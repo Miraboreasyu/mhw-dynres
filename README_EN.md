@@ -12,7 +12,7 @@ Disassembly of `sMhRender::updateDynamicResolution` (`0x14229ED30`) and the grap
 
 | Aspect | Vanilla MHW "Variable" Resolution | `mhw-dynres` |
 | :--- | :--- | :--- |
-| **Framerate Target** | Ignores your PC FPS cap (defaults to hardcoded ~`38 / 42 ms` console-era thresholds; only swaps static constant pairs) | Automatically reads in-game `mMaxFps` (`sMain + 0x5C`, `30..240 FPS`; "No Limit" falls back to `90`), or uses manual `TargetFps` |
+| **Framerate Target** | Ignores your PC FPS cap (defaults to hardcoded ~`38 / 42 ms` console-era thresholds; only swaps static constant pairs) | Automatically reads in-game `mMaxFps` (`sMain + 0x5C`, `30..240 FPS`; stays idle at `1.00` when set to "No Limit" unless manual `TargetFps` is configured) |
 | **Scaling Granularity** | 6 coarse discrete integer levels (`±1` step at a time) | Continuous **square-root proportional scaling** with engine-native **16-pixel width alignment** and exact `1.000` recovery snap |
 | **CPU / GPU Separation** | Mixes GPU time with `mActualFps` and present-stall timing | Driven **strictly by hardware GPU frame time** — never drops resolution during CPU-bound stalls |
 | **Timestamp Latency** | Reads a **6-frame-stale** query slot (`+0x1F518`) | On DX12, reads directly from MHW's persistently mapped timestamp readback ring (`cD3DRender + 0x1670`) with strict monotonicity validation (~**3 frames lag**; clean fallback to `+0x1F518` on DX11) |
@@ -76,7 +76,7 @@ Edits to `nativePC\plugins\mhw_dynres.ini` auto-reload within ~0.5s. Hotkeys tri
 | :--- | :--- | :--- |
 | `Enabled` | `1` | Master switch (`1` active, `0` vanilla passthrough) |
 | `Mode` | `menu` | `menu` (follow in-game Image Quality), `dynamic` (always-on), `fixed_85`, `fixed_75`, or `fixed` |
-| `TargetFps` | `0` | Target FPS budget (`0` = auto-match in-game Frame Rate cap `30..240`; `No Limit` falls back to `90`) |
+| `TargetFps` | `0` | Target FPS budget (`0` = auto-match in-game Frame Rate cap `30..240`; if set to `No Limit` with `TargetFps=0`, dynamic modes stay idle at `1.00`; fixed modes and explicit `TargetFps` still apply) |
 | `MinScale` | `0.70` | Minimum scale in `dynamic` / `Variable (Prioritize Framerate)` mode (`>= 0.50`) |
 | `MinScaleResolution` | `0.82` | Minimum scale in `Variable (Prioritize Resolution)` mode |
 | `MaxScale` | `1.00` | Maximum render scale ceiling |

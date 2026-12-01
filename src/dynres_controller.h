@@ -21,13 +21,13 @@ inline float ClampFloat(float v, float lo, float hi) noexcept {
 }
 
 inline float ResolveTargetFps(float configuredTargetFps, float engineFpsCap) noexcept {
-    if (configuredTargetFps >= 30.0f) {
+    if (std::isfinite(configuredTargetFps) && configuredTargetFps >= 30.0f) {
         return ClampFloat(configuredTargetFps, 30.0f, 240.0f);
     }
     if (std::isfinite(engineFpsCap) && engineFpsCap >= 30.0f && engineFpsCap <= 240.0f) {
         return engineFpsCap;
     }
-    return 90.0f;
+    return 0.0f;
 }
 
 inline float QuantizeScale16px(float         desiredScale,
@@ -202,7 +202,8 @@ public:
         float desiredScale       = 1.0f;
         bool  shouldApply        = false;
         bool  controllerActive   = false;
-        float effectiveTargetFps = 90.0f;
+        bool  waitingForFpsCap   = false;
+        float effectiveTargetFps = 0.0f;
     };
 
     void Reset() noexcept {
@@ -222,11 +223,18 @@ public:
     StepOutput Update(const StepInput& in, const Config& cfg) noexcept {
         bool active = false;
         Config effCfg = ResolveMenuProfile(cfg, in.menuState, active);
+        const float targetFps = ResolveTargetFps(effCfg.targetFps, in.engineFpsCap);
+        const bool unlimitedStandby =
+            (active && effCfg.mode == DynResMode::Dynamic && targetFps < 30.0f);
+        if (unlimitedStandby) {
+            active = false;
+        }
         effCfg.enabled = active;
 
         StepOutput out{};
         out.controllerActive   = active;
-        out.effectiveTargetFps = ResolveTargetFps(effCfg.targetFps, in.engineFpsCap);
+        out.waitingForFpsCap   = unlimitedStandby;
+        out.effectiveTargetFps = targetFps;
         ++tele_.frames;
 
         const std::uint32_t effLag = (in.gpuLagFrames >= 1U && in.gpuLagFrames <= 6U)
@@ -257,7 +265,7 @@ public:
         }
 
         if (!effCfg.enabled) {
-            const bool menuDrivenOff = (cfg.enabled && cfg.mode == DynResMode::Menu &&
+            const bool menuDrivenOff = (!unlimitedStandby && cfg.enabled && cfg.mode == DynResMode::Menu &&
                                         wasMenuDriven_ && in.menuState == GameMenuDynResState::Off);
             const bool needRestore   = (wasEnabled_ && currentScale_ < 0.9999f && !menuDrivenOff);
             currentScale_      = 1.0f;

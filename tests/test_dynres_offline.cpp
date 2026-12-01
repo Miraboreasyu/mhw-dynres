@@ -192,9 +192,11 @@ void TestDynResController() {
     EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 90.0f),  90.0f,  0.001);
     EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 60.0f),  60.0f,  0.001);
     EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 144.0f), 144.0f, 0.001);
-    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 300.0f), 90.0f,  0.001); // No Limit (300) fallback
-    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 0.0f),   90.0f,  0.001);
-    EXPECT_NEAR(dynres::ResolveTargetFps(120.0f, 90.0f), 120.0f, 0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 300.0f), 0.0f,   0.001); // No Limit (300) -> 0.0f (unlimited/standby)
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 0.0f),   0.0f,   0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(120.0f, 90.0f),  120.0f, 0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(120.0f, 300.0f), 120.0f, 0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(std::numeric_limits<float>::quiet_NaN(), 90.0f), 90.0f, 0.001);
 
     // 2. 16-pixel alignment math matching sMhRender::setContentScale @ 0x14229BD70
     EXPECT_NEAR(dynres::QuantizeScale16px(0.80f, 3840U, 1.0f), 0.80f, 0.001);
@@ -531,6 +533,113 @@ void TestDynResController() {
         const auto f10ToMenuOff2 = stepMenu(8.0f, dynres::GameMenuDynResState::Off);
         EXPECT_TRUE(!f10ToMenuOff2.controllerActive);
         EXPECT_TRUE(!f10ToMenuOff2.shouldApply);
+    }
+
+    // 9. In-game FrameRate = No Limit (300.0f) standby & restore behavior
+    {
+        dynres::Config unlCfg{};
+        unlCfg.targetFps = 0.0f;
+
+        dynres::DynResController unlCtrl;
+        unlCtrl.Reset();
+
+        auto stepCap = [&](float gpuMs, float cap, dynres::DynResMode mode, dynres::GameMenuDynResState st) {
+            unlCfg.mode = mode;
+            dynres::DynResController::StepInput in{};
+            in.gpuMs             = gpuMs;
+            in.queryInvalid      = false;
+            in.engineFpsCap      = cap;
+            in.baseImageScale    = 1.0f;
+            in.gpuLagFrames      = 3U;
+            in.isDuplicateSample = false;
+            in.menuState         = st;
+            return unlCtrl.Update(in, unlCfg);
+        };
+
+        // Case 1: Mode=dynamic, TargetFps=0, No Limit (300.0f) -> idle standby at 1.00 even under 18ms spike
+        for (int i = 0; i < 15; ++i) {
+            const auto o = stepCap(18.0f, 300.0f, dynres::DynResMode::Dynamic, dynres::GameMenuDynResState::Off);
+            EXPECT_TRUE(!o.controllerActive);
+            EXPECT_TRUE(o.waitingForFpsCap);
+            EXPECT_TRUE(!o.shouldApply);
+            EXPECT_TRUE(o.desiredScale == 1.00f);
+            EXPECT_NEAR(o.effectiveTargetFps, 0.0f, 0.001);
+        }
+
+        // Case 2: Mode=menu(PrioritizeFramerate), TargetFps=0, No Limit (300.0f) -> idle standby at 1.00
+        for (int i = 0; i < 15; ++i) {
+            const auto o = stepCap(18.0f, 300.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+            EXPECT_TRUE(!o.controllerActive);
+            EXPECT_TRUE(o.waitingForFpsCap);
+            EXPECT_TRUE(!o.shouldApply);
+            EXPECT_TRUE(o.desiredScale == 1.00f);
+        }
+
+        // Case 3: Switch engine cap 300 -> 90 (activates, drops < 0.90), then back 90 -> 300 (restores 1.00 ONCE)
+        for (int i = 0; i < 8; ++i) {
+            const auto w = stepCap(7.4f, 90.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+            EXPECT_TRUE(w.controllerActive);
+            EXPECT_TRUE(!w.waitingForFpsCap);
+            EXPECT_NEAR(w.effectiveTargetFps, 90.0f, 0.001);
+        }
+        for (int i = 0; i < 10; ++i) {
+            stepCap(18.0f, 90.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+        }
+        EXPECT_TRUE(unlCtrl.CurrentScale() < 0.90f);
+
+        const auto toUnl1 = stepCap(18.0f, 300.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!toUnl1.controllerActive);
+        EXPECT_TRUE(toUnl1.waitingForFpsCap);
+        EXPECT_TRUE(toUnl1.shouldApply);
+        EXPECT_TRUE(toUnl1.desiredScale == 1.00f);
+        EXPECT_NEAR(toUnl1.effectiveTargetFps, 0.0f, 0.001);
+
+        const auto toUnl2 = stepCap(18.0f, 300.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!toUnl2.controllerActive);
+        EXPECT_TRUE(toUnl2.waitingForFpsCap);
+        EXPECT_TRUE(!toUnl2.shouldApply);
+        EXPECT_TRUE(toUnl2.desiredScale == 1.00f);
+
+        // Case 4: Explicit TargetFps=120 with No Limit (300.0f) stays active and drops below 0.95 under 12ms spike
+        unlCtrl.Reset();
+        unlCfg.targetFps = 120.0f;
+        for (int i = 0; i < 8; ++i) {
+            const auto w = stepCap(6.0f, 300.0f, dynres::DynResMode::Dynamic, dynres::GameMenuDynResState::Off);
+            EXPECT_TRUE(w.controllerActive);
+            EXPECT_TRUE(!w.waitingForFpsCap);
+            EXPECT_NEAR(w.effectiveTargetFps, 120.0f, 0.001);
+        }
+        for (int i = 0; i < 10; ++i) {
+            stepCap(12.0f, 300.0f, dynres::DynResMode::Dynamic, dynres::GameMenuDynResState::Off);
+        }
+        EXPECT_TRUE(unlCtrl.CurrentScale() < 0.95f);
+
+        // Case 5: Fixed modes still operate normally while FrameRate = No Limit & TargetFps = 0,
+        // and cycling fixed_75 -> menu(PrioritizeFramerate) restores 1.00 ONCE
+        unlCtrl.Reset();
+        unlCfg.targetFps = 0.0f;
+        const auto f85Unl = stepCap(18.0f, 300.0f, dynres::DynResMode::Fixed85, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(f85Unl.controllerActive);
+        EXPECT_TRUE(!f85Unl.waitingForFpsCap);
+        EXPECT_TRUE(f85Unl.shouldApply);
+        EXPECT_NEAR(f85Unl.desiredScale, 0.85f, 0.001);
+
+        const auto f75Unl = stepCap(18.0f, 300.0f, dynres::DynResMode::Fixed75, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(f75Unl.controllerActive);
+        EXPECT_TRUE(!f75Unl.waitingForFpsCap);
+        EXPECT_TRUE(f75Unl.shouldApply);
+        EXPECT_NEAR(f75Unl.desiredScale, 0.75f, 0.001);
+
+        const auto f75ToMenuVar1 = stepCap(18.0f, 300.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!f75ToMenuVar1.controllerActive);
+        EXPECT_TRUE(f75ToMenuVar1.waitingForFpsCap);
+        EXPECT_TRUE(f75ToMenuVar1.shouldApply);
+        EXPECT_TRUE(f75ToMenuVar1.desiredScale == 1.00f);
+
+        const auto f75ToMenuVar2 = stepCap(18.0f, 300.0f, dynres::DynResMode::Menu, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!f75ToMenuVar2.controllerActive);
+        EXPECT_TRUE(f75ToMenuVar2.waitingForFpsCap);
+        EXPECT_TRUE(!f75ToMenuVar2.shouldApply);
     }
 }
 

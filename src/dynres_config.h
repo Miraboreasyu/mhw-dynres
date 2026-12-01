@@ -18,7 +18,7 @@ enum class DynResMode : std::uint8_t {
 struct Config {
     bool          enabled               = true;
     DynResMode    mode                  = DynResMode::Menu;
-    float         targetFps             = 0.0f;   // 0 = auto-match game FrameRate cap (30..240; No Limit=300 falls back to 90)
+    float         targetFps             = 0.0f;   // 0 = auto-match game FrameRate cap (30..240; No Limit = dynamic standby at 1.00)
     float         minScale              = 0.70f;  // Lower scale limit [0.50 .. 1.00]
     float         minScaleResolution    = 0.82f;  // Lower scale limit when Menu=Variable (Prioritize Resolution)
     float         maxScale              = 1.00f;  // Upper scale limit [minScale .. 1.00]

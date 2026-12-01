@@ -45,6 +45,7 @@ std::uint64_t            g_lastTelemetryFrame = 0ULL;
 std::uint64_t            g_lastFreshEndTs     = 0ULL;
 bool                     g_hasMenuState       = false;
 dynres::GameMenuDynResState g_lastMenuState   = dynres::GameMenuDynResState::Off;
+bool                     g_loggedUnlimitedHint = false;
 
 inline bool IsCanonicalPtr(std::uintptr_t p) noexcept {
     return p >= 0x100000ULL && p <= 0x00007FFFFFFF0000ULL;
@@ -282,6 +283,7 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
                        dynres::GameMenuDynResState    menuState,
                        float                          effectiveTargetFps,
                        float                          engineCap,
+                       bool                           waitingForFpsCap,
                        std::uint32_t                  vpW,
                        std::uint32_t                  vpH,
                        float                          curApplied,
@@ -315,17 +317,25 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
         std::snprintf(modeLabel, sizeof(modeLabel), "%s", dynres::DynResModeName(cfg.mode));
     }
 
+    char targetLabel[32]{};
+    if (effectiveTargetFps >= 30.0f) {
+        std::snprintf(targetLabel, sizeof(targetLabel), "%.0ffps(cap=%.0f)", effectiveTargetFps, engineCap);
+    } else if (waitingForFpsCap) {
+        std::snprintf(targetLabel, sizeof(targetLabel), "standby(cap=%.0f)", engineCap);
+    } else {
+        std::snprintf(targetLabel, sizeof(targetLabel), "unlimited(cap=%.0f)", engineCap);
+    }
+
     g_lastTelemetryTick  = nowMs;
     g_lastTelemetryFrame = frameNow;
 
     dynres::Log(
-        "stats: on=%d mode=%s target=%.0ffps(cap=%.0f) | %.1f fps (%.2f ms, %lluF) | "
+        "stats: on=%d mode=%s target=%s | %.1f fps (%.2f ms, %lluF) | "
         "gpu{avg=%.2fms max=%.2fms ema=%.2fms lag=%.1fF valid=%llu inv=%llu} | "
         "scale{cur=%.3f min=%.3f res=%ux%u/%ux%u drops=%llu(sev=%llu) rec=%llu}",
         cfg.enabled ? 1 : 0,
         modeLabel,
-        effectiveTargetFps,
-        engineCap,
+        targetLabel,
         fps, avgMs, static_cast<unsigned long long>(dFrames),
         avgGpuMs, tele.maxGpuMs, tele.lastEmaGpuMs, avgLag,
         static_cast<unsigned long long>(tele.validGpuSamples),
@@ -434,19 +444,37 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
 
         step = g_dynRes.Update(in, cfgCopy);
 
+        if (step.waitingForFpsCap) {
+            if (!g_loggedUnlimitedHint) {
+                g_loggedUnlimitedHint = true;
+                dynres::Log(
+                    "standby: in-game FrameRate is No Limit (cap=%.0f) and TargetFps=0; "
+                    "dynamic scaling idle at 1.00 (set an in-game FPS cap 30..240 or TargetFps in mhw_dynres.ini)",
+                    engineCap);
+            }
+        } else {
+            g_loggedUnlimitedHint = false;
+        }
+
         const std::uint64_t nowMs = ::GetTickCount64();
         if (forceLog ||
             (cfgCopy.telemetryLogSec > 0U &&
              (nowMs - g_lastTelemetryTick) >= static_cast<std::uint64_t>(cfgCopy.telemetryLogSec) * 1000ULL)) {
             teleSnap = g_dynRes.ConsumeTelemetry();
             FlushTelemetryLog(cfgCopy, teleSnap, snap.menuState, step.effectiveTargetFps, engineCap,
-                              snap.vpW, snap.vpH, snap.curApplied, nowMs, frameNow);
+                              step.waitingForFpsCap, snap.vpW, snap.vpH, snap.curApplied, nowMs, frameNow);
         }
     }
 
     if (!step.controllerActive) {
         if (step.shouldApply && snap.ok) {
             ApplyContentScaleSEH(sMhRender, 1.0f);
+        }
+        if (step.waitingForFpsCap) {
+            if (snap.ok && snap.rawQueryInvalid) {
+                ClearGpuQueryInvalidSEH(sMhRender);
+            }
+            return;
         }
         if (g_origUpdateDynRes) {
             g_origUpdateDynRes(sMhRender);
@@ -498,8 +526,9 @@ bool InitializePlugin() {
         g_lastTelemetryTick  = ::GetTickCount64();
         g_lastTelemetryFrame = 0ULL;
         g_lastFreshEndTs     = 0ULL;
-        g_hasMenuState       = false;
-        g_lastMenuState      = dynres::GameMenuDynResState::Off;
+        g_hasMenuState        = false;
+        g_lastMenuState       = dynres::GameMenuDynResState::Off;
+        g_loggedUnlimitedHint = false;
     }
 
     const auto& scaleSpec = dynres::addr::kPrologueChecks[1];
