@@ -1,0 +1,638 @@
+// ============================================================================
+//  Offline Regression & Binary Verification Suite for `mhw_dynres`
+// ============================================================================
+#include "dynres_config.h"
+#include "dynres_controller.h"
+#include "dynres_hook.h"
+#include "mhw_addresses.h"
+
+#include <windows.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+#define EXPECT_TRUE(cond)                                                          \
+    do {                                                                           \
+        if (cond) {                                                                \
+            ++g_pass;                                                              \
+        } else {                                                                   \
+            ++g_fail;                                                              \
+            std::printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);          \
+        }                                                                          \
+    } while (0)
+
+#define EXPECT_EQ(a, b)                                                            \
+    do {                                                                           \
+        if ((a) == (b)) {                                                          \
+            ++g_pass;                                                              \
+        } else {                                                                   \
+            ++g_fail;                                                              \
+            std::printf("FAIL [%s:%d]: %s != %s (%lld vs %lld)\n",                \
+                        __FILE__, __LINE__, #a, #b,                                \
+                        static_cast<long long>(a), static_cast<long long>(b));     \
+        }                                                                          \
+    } while (0)
+
+#define EXPECT_NEAR(a, b, eps)                                                     \
+    do {                                                                           \
+        const double va = static_cast<double>(a);                                  \
+        const double vb = static_cast<double>(b);                                  \
+        if (std::fabs(va - vb) <= static_cast<double>(eps)) {                      \
+            ++g_pass;                                                              \
+        } else {                                                                   \
+            ++g_fail;                                                              \
+            std::printf("FAIL [%s:%d]: %s != %s (%.4f vs %.4f)\n",                 \
+                        __FILE__, __LINE__, #a, #b, va, vb);                       \
+        }                                                                          \
+    } while (0)
+
+void TestProloguesAgainstTextBin() {
+    const char* textPath = std::getenv("MHW_TEXT_BIN");
+    if (!textPath || textPath[0] == '\0') {
+        std::printf("[SKIP] MHW_TEXT_BIN not set; skipping 15.23 .text prologue check\n");
+        return;
+    }
+
+    FILE* f = std::fopen(textPath, "rb");
+    EXPECT_TRUE(f != nullptr);
+    if (!f) return;
+
+    constexpr std::uint64_t kTextBaseRva = 0x1000ULL;
+    std::size_t verified = 0U;
+    for (std::size_t i = 0U; i < dynres::addr::kPrologueCheckCount; ++i) {
+        const auto& sp = dynres::addr::kPrologueChecks[i];
+        if (sp.rva < kTextBaseRva) {
+            EXPECT_TRUE(false);
+            continue;
+        }
+        const long fileOff = static_cast<long>(sp.rva - kTextBaseRva);
+        EXPECT_TRUE(std::fseek(f, fileOff, SEEK_SET) == 0);
+        std::uint8_t buf[16]{};
+        EXPECT_TRUE(std::fread(buf, 1, 16, f) == 16U);
+        const bool match = (std::memcmp(buf, sp.prologue, 16) == 0);
+        if (!match) {
+            std::printf("  Prologue mismatch on %s @ RVA 0x%08X\n", sp.name, sp.rva);
+        }
+        EXPECT_TRUE(match);
+        ++verified;
+    }
+    std::fclose(f);
+    std::printf("[PASS] Verified %zu/%zu hook/helper prologues byte-for-byte against %s\n",
+                verified, dynres::addr::kPrologueCheckCount, textPath);
+}
+
+void TestConfigParsing() {
+    const std::string ini =
+        "\xEF\xBB\xBF"
+        "; DynRes config\n"
+        "Enabled=1\n"
+        "Mode=fixed_85\n"
+        "TargetFps=120\n"
+        "MinScale=0.80\n"
+        "MaxScale=0.72 ; clamped up to MinScale (0.80)\n"
+        "FixedScale=0.75\n"
+        "DropThresholdPct=88\n"
+        "RecoverThresholdPct=87 ; clamped to DropThresholdPct - 4 (84)\n"
+        "MaxDropStep=0.08\n"
+        "RecoverStep=0.03\n"
+        "SevereThresholdPct=120\n"
+        "SevereMaxDropStep=0.20\n"
+        "DropConfirmFrames=3\n"
+        "DropCooldownFrames=8\n"
+        "RecoverCooldownFrames=30\n"
+        "KeyToggle=F8\n"
+        "KeyCycleMode=F10\n"
+        "KeyReload=F11\n"
+        "TelemetryLogSec=15\n";
+
+    const dynres::Config c = dynres::ParseConfigContent(ini);
+    EXPECT_TRUE(c.enabled);
+    EXPECT_EQ(static_cast<int>(c.mode), static_cast<int>(dynres::DynResMode::Fixed85));
+    EXPECT_NEAR(c.targetFps, 120.0f, 0.001);
+    EXPECT_NEAR(c.minScale, 0.80f, 0.001);
+    EXPECT_NEAR(c.maxScale, 0.80f, 0.001);
+    EXPECT_NEAR(c.fixedScale, 0.75f, 0.001);
+    EXPECT_NEAR(c.dropThresholdPct, 88.0f, 0.001);
+    EXPECT_NEAR(c.recoverThresholdPct, 84.0f, 0.001);
+    EXPECT_NEAR(c.maxDropStep, 0.08f, 0.001);
+    EXPECT_NEAR(c.recoverStep, 0.03f, 0.001);
+    EXPECT_NEAR(c.severeThresholdPct, 120.0f, 0.001);
+    EXPECT_NEAR(c.severeMaxDropStep, 0.20f, 0.001);
+    EXPECT_EQ(c.dropConfirmFrames, 3U);
+    EXPECT_EQ(c.dropCooldownFrames, 8U);
+    EXPECT_EQ(c.recoverCooldownFrames, 30U);
+    EXPECT_EQ(c.vkTogglePlugin, VK_F8);
+    EXPECT_EQ(c.vkCycleMode, VK_F10);
+    EXPECT_EQ(c.vkReloadIni, VK_F11);
+    EXPECT_EQ(c.telemetryLogSec, 15U);
+
+    // Clamping invariants on SevereThresholdPct & SevereMaxDropStep
+    const dynres::Config clamped = dynres::ParseConfigContent(
+        "DropThresholdPct=95\n"
+        "SevereThresholdPct=90\n"
+        "MaxDropStep=0.15\n"
+        "SevereMaxDropStep=0.10\n");
+    EXPECT_NEAR(clamped.severeThresholdPct, 100.0f, 0.001);
+    EXPECT_NEAR(clamped.severeMaxDropStep, 0.15f, 0.001);
+
+    // Mode=menu & MinScaleResolution parsing + clamping to MaxScale
+    const dynres::Config menuCfg = dynres::ParseConfigContent(
+        "Mode=menu\n"
+        "MaxScale=0.80\n"
+        "MinScale=0.70\n"
+        "MinScaleResolution=0.84\n");
+    EXPECT_EQ(static_cast<int>(menuCfg.mode), static_cast<int>(dynres::DynResMode::Menu));
+    EXPECT_NEAR(menuCfg.minScaleResolution, 0.80f, 0.001);
+
+    const dynres::Config menuCfg2 = dynres::ParseConfigContent(
+        "Mode=menu\n"
+        "MinScaleResolution=0.84\n");
+    EXPECT_EQ(static_cast<int>(menuCfg2.mode), static_cast<int>(dynres::DynResMode::Menu));
+    EXPECT_NEAR(menuCfg2.minScaleResolution, 0.84f, 0.001);
+
+    // NaN / Inf safety guard in ClampF & TargetFps
+    const dynres::Config nonFinite = dynres::ParseConfigContent(
+        "TargetFps=inf\n"
+        "MinScale=nan\n"
+        "MinScaleResolution=inf\n"
+        "MaxScale=nan\n"
+        "FixedScale=-inf\n"
+        "MaxDropStep=nan\n");
+    EXPECT_TRUE(std::isfinite(nonFinite.targetFps));
+    EXPECT_TRUE(std::isfinite(nonFinite.minScale));
+    EXPECT_TRUE(std::isfinite(nonFinite.minScaleResolution));
+    EXPECT_TRUE(std::isfinite(nonFinite.maxScale));
+    EXPECT_TRUE(std::isfinite(nonFinite.fixedScale));
+    EXPECT_TRUE(std::isfinite(nonFinite.maxDropStep));
+    EXPECT_NEAR(nonFinite.targetFps, 0.0f, 0.001);
+    EXPECT_NEAR(nonFinite.minScale, 0.50f, 0.001);
+    EXPECT_NEAR(nonFinite.maxScale, 0.50f, 0.001);
+}
+
+void TestDynResController() {
+    // 0. Verified 15.23 sMain timing/cap & menu state offsets
+    static_assert(dynres::addr::kOffSMainBaseFps == 0x0058U, "sMain+0x58 is mBaseFps");
+    static_assert(dynres::addr::kOffSMainMaxFps == 0x005CU, "sMain+0x5C is mMaxFps");
+    static_assert(dynres::addr::kOffRenderDynResActive == 0x7B3B0U, "sMhRender+0x7B3B0 is active");
+    static_assert(dynres::addr::kOffRenderDynResUpThr == 0x7B3C0U, "sMhRender+0x7B3C0 is upThr");
+    ++g_pass;
+    ++g_pass;
+    ++g_pass;
+    ++g_pass;
+
+    // 1. Auto target FPS resolution
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 90.0f),  90.0f,  0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 60.0f),  60.0f,  0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 144.0f), 144.0f, 0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 300.0f), 90.0f,  0.001); // No Limit (300) fallback
+    EXPECT_NEAR(dynres::ResolveTargetFps(0.0f, 0.0f),   90.0f,  0.001);
+    EXPECT_NEAR(dynres::ResolveTargetFps(120.0f, 90.0f), 120.0f, 0.001);
+
+    // 2. 16-pixel alignment math matching sMhRender::setContentScale @ 0x14229BD70
+    EXPECT_NEAR(dynres::QuantizeScale16px(0.80f, 3840U, 1.0f), 0.80f, 0.001);
+    EXPECT_NEAR(dynres::QuantizeScale16px(0.85f, 3840U, 1.0f), 0.85f, 0.001);
+    EXPECT_NEAR(dynres::QuantizeScale16px(0.30f, 3840U, 1.0f), 0.50f, 0.001);
+    const float q1080 = dynres::QuantizeScale16px(0.77f, 1920U, 1.0f);
+    const std::uint32_t px1080 = static_cast<std::uint32_t>(std::lround(q1080 * 1920.0f));
+    EXPECT_EQ(px1080 % 16U, 0U);
+
+    // 3. Warmup, steady native 4K, Fatalis GPU spike drop, cooldown, deadband, recovery
+    dynres::Config cfg{};
+    cfg.enabled               = true;
+    cfg.mode                  = dynres::DynResMode::Dynamic;
+    cfg.targetFps             = 0.0f; // auto -> 90 FPS (11.111ms budget, drop>10.0ms, rec<8.44ms)
+    cfg.minScale              = 0.70f;
+    cfg.maxScale              = 1.00f;
+    cfg.dropThresholdPct      = 90.0f;
+    cfg.recoverThresholdPct   = 76.0f;
+    cfg.maxDropStep           = 0.06f;
+    cfg.recoverStep           = 0.02f;
+    cfg.dropConfirmFrames     = 2U;
+    cfg.dropCooldownFrames    = 6U;
+    cfg.recoverCooldownFrames = 24U;
+
+    dynres::DynResController ctrl;
+    ctrl.Reset();
+
+    auto stepFrame = [&](float gpuMs, bool invalid = false, float cap = 90.0f) {
+        return ctrl.Update(dynres::DynResController::StepInput{ gpuMs, invalid, cap, 1.0f }, cfg);
+    };
+
+    // First 8 frames (even with high GPU spike) must only observe during warmup
+    for (int i = 0; i < 8; ++i) {
+        const auto o = stepFrame(15.0f);
+        EXPECT_NEAR(o.desiredScale, 1.00f, 0.001);
+        EXPECT_TRUE(!o.shouldApply);
+    }
+
+    // Invalid / NaN GPU samples must not alter scale
+    {
+        const auto o1 = stepFrame(25.0f, true);
+        const auto o2 = stepFrame(0.01f, false);
+        const auto o3 = stepFrame(std::numeric_limits<float>::quiet_NaN(), false);
+        EXPECT_NEAR(o1.desiredScale, 1.00f, 0.001);
+        EXPECT_NEAR(o2.desiredScale, 1.00f, 0.001);
+        EXPECT_NEAR(o3.desiredScale, 1.00f, 0.001);
+    }
+
+    // Normal GPU load (8.0 ms < 10.0 ms) keeps 100% native 4K (and stays 1.00 if CPU-bound)
+    for (int i = 0; i < 10; ++i) {
+        const auto o = stepFrame(8.0f);
+        EXPECT_NEAR(o.desiredScale, 1.00f, 0.001);
+    }
+
+    // Mild Fatalis flame GPU spike (12.5 ms, in [10.0 .. 12.78]): 1st frame builds confirmation, 2nd triggers drop
+    const auto d0 = stepFrame(12.5f);
+    EXPECT_NEAR(d0.desiredScale, 1.00f, 0.001);
+    EXPECT_TRUE(!d0.shouldApply);
+    const auto d1 = stepFrame(12.5f);
+    EXPECT_TRUE(d1.shouldApply);
+    EXPECT_TRUE(d1.desiredScale < 0.99f);
+    EXPECT_TRUE(d1.desiredScale >= 0.94f - 0.0001f); // capped by maxDropStep=0.06
+
+    // Immediate next 6 frames are inside 6-frame query-ring settling cooldown -> zero overshoot!
+    for (int i = 0; i < 6; ++i) {
+        const auto hold = stepFrame(12.5f);
+        EXPECT_NEAR(hold.desiredScale, d1.desiredScale, 0.0001);
+        EXPECT_TRUE(!hold.shouldApply);
+    }
+
+    // Deadband check (~9.2 ms, inside [8.44..10.0]) holds rock-steady with zero drops/recovers
+    for (int i = 0; i < 20; ++i) {
+        const auto db = stepFrame(9.2f);
+        EXPECT_NEAR(db.desiredScale, d1.desiredScale, 0.0001);
+        EXPECT_TRUE(!db.shouldApply);
+    }
+
+    // Clear sky (7.0 ms < 8.44 ms) recovers cleanly back to 1.00
+    for (int i = 0; i < 160; ++i) {
+        stepFrame(7.0f);
+    }
+    EXPECT_NEAR(ctrl.CurrentScale(), 1.00f, 0.001);
+
+    // 4. Fixed mode & disable restore-to-1.00 transition
+    cfg.mode = dynres::DynResMode::Fixed75;
+    const auto f75 = stepFrame(8.0f);
+    EXPECT_NEAR(f75.desiredScale, 0.75f, 0.001);
+    EXPECT_TRUE(f75.shouldApply);
+
+    cfg.enabled = false;
+    const auto dis1 = stepFrame(8.0f);
+    EXPECT_NEAR(dis1.desiredScale, 1.00f, 0.001);
+    EXPECT_TRUE(dis1.shouldApply); // Restores 1.00 once
+
+    const auto dis2 = stepFrame(8.0f);
+    EXPECT_NEAR(dis2.desiredScale, 1.00f, 0.001);
+    EXPECT_TRUE(!dis2.shouldApply); // No redundant calls afterwards
+
+    // 5. Realistic 90 FPS Fatalis nova simulation & exact 1.000 recovery snap (no 0.996 / 3824x2151 residue)
+    dynres::Config defCfg{};
+    defCfg.mode = dynres::DynResMode::Dynamic;
+    dynres::DynResController novaCtrl;
+    novaCtrl.Reset();
+    auto stepDefault90 = [&](float gpuMs, std::uint32_t lag = 6U, bool dup = false) {
+        dynres::DynResController::StepInput in{};
+        in.gpuMs             = gpuMs;
+        in.queryInvalid      = false;
+        in.engineFpsCap      = 90.0f;
+        in.baseImageScale    = 1.0f;
+        in.gpuLagFrames      = lag;
+        in.isDuplicateSample = dup;
+        return novaCtrl.Update(in, defCfg);
+    };
+    for (int i = 0; i < 8; ++i) {
+        stepDefault90(7.4f); // warmup
+    }
+    for (int i = 0; i < 15; ++i) {
+        const auto o = stepDefault90(7.4f);
+        EXPECT_NEAR(o.effectiveTargetFps, 90.0f, 0.001);
+        EXPECT_NEAR(o.desiredScale, 1.00f, 0.001);
+    }
+    for (int i = 0; i < 20; ++i) {
+        stepDefault90(16.6f);
+    }
+    EXPECT_TRUE(novaCtrl.CurrentScale() <= 0.78f);
+    EXPECT_TRUE(novaCtrl.CurrentScale() >= 0.70f - 0.0001f);
+    // Recover all the way back to exact 1.000000f (15 steps * 30F = 450F)
+    for (int i = 0; i < 500; ++i) {
+        stepDefault90(7.4f);
+    }
+    EXPECT_TRUE(novaCtrl.CurrentScale() == 1.00f);
+    EXPECT_TRUE(dynres::QuantizeScale16px(novaCtrl.CurrentScale(), 3840U, 1.0f) == 1.00f);
+
+    // Explicitly verify fractional recovery near 0.9996 snaps cleanly to exact 1.000
+    {
+        dynres::DynResController snapCtrl;
+        snapCtrl.Reset();
+        for (int i = 0; i < 8; ++i) {
+            snapCtrl.Update({ 7.4f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        }
+        // Mild frames build EMA above 10.0ms and trigger a single off-grid drop (~0.94..0.95)
+        for (int i = 0; i < 4; ++i) {
+            snapCtrl.Update({ 11.2f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        }
+        EXPECT_TRUE(snapCtrl.CurrentScale() < 0.99f);
+        for (int i = 0; i < 200; ++i) {
+            snapCtrl.Update({ 7.0f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        }
+        EXPECT_TRUE(snapCtrl.CurrentScale() == 1.00f);
+        EXPECT_TRUE(dynres::QuantizeScale16px(snapCtrl.CurrentScale(), 3840U, 1.0f) == 1.00f);
+    }
+
+    // 6. Severe 18.1 ms spike fast-path with lag=2 + duplicate sample suppression
+    {
+        dynres::DynResController sevCtrl;
+        sevCtrl.Reset();
+        for (int i = 0; i < 8; ++i) {
+            sevCtrl.Update({ 7.4f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        }
+        (void)sevCtrl.ConsumeTelemetry();
+
+        // 1st severe frame triggers immediate single-frame drop capped at severeMaxDropStep (0.18 -> 0.82)
+        const auto s0 = sevCtrl.Update({ 18.1f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        EXPECT_TRUE(s0.shouldApply);
+        EXPECT_NEAR(s0.desiredScale, 0.82f, 0.001);
+
+        // Duplicate readback sample must not advance cooldown or pollute counters
+        const auto dupOut = sevCtrl.Update({ 18.1f, false, 90.0f, 1.0f, 2U, true }, defCfg);
+        EXPECT_NEAR(dupOut.desiredScale, 0.82f, 0.0001);
+        EXPECT_TRUE(!dupOut.shouldApply);
+
+        // With lag=2 -> settleFrames = 3: 3 fresh frames settle, 4th follow-up frame drops further cleanly
+        for (int i = 0; i < 3; ++i) {
+            const auto settle = sevCtrl.Update({ 18.1f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+            EXPECT_NEAR(settle.desiredScale, 0.82f, 0.0001);
+            EXPECT_TRUE(!settle.shouldApply);
+        }
+        const auto s1 = sevCtrl.Update({ 18.1f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        EXPECT_TRUE(s1.shouldApply);
+        EXPECT_TRUE(s1.desiredScale <= 0.74f);
+        EXPECT_TRUE(s1.desiredScale >= 0.70f - 0.0001f);
+
+        const auto tele = sevCtrl.ConsumeTelemetry();
+        EXPECT_EQ(tele.validGpuSamples, 5ULL); // 1 + 3 + 1 valid (duplicate excluded)
+        EXPECT_EQ(tele.invalidGpuSamples, 0ULL);
+        EXPECT_EQ(tele.severeDrops, 2ULL);
+        EXPECT_EQ(tele.scaleDrops, 2ULL);
+        EXPECT_EQ(tele.lagSamples, 5ULL);
+        EXPECT_EQ(tele.sumLagFrames, 10ULL);
+
+        // 15 steps * (24 + 3) = 405 frames to recover from ~0.70 back to exact 1.000
+        for (int i = 0; i < 450; ++i) {
+            sevCtrl.Update({ 7.4f, false, 90.0f, 1.0f, 2U, false }, defCfg);
+        }
+        EXPECT_TRUE(sevCtrl.CurrentScale() == 1.00f);
+    }
+
+    // 7. SelectFreshestD3D12Timestamp ring validation & lag calculation
+    {
+        constexpr std::uint64_t kFreq = 10000000ULL; // 10 MHz -> 10,000 ticks/ms
+        constexpr std::uint64_t kRef  = 1000000ULL;
+        dynres::FreshTimestampSlot slots[6]{};
+
+        // Case A: All stale/invalid/half-written -> found=false, fallback lag=6
+        slots[0] = { kRef - 50000ULL, kRef - 40000ULL, true }; // old
+        slots[1] = { kRef,            kRef + 80000ULL, true }; // begin == ref (not strictly newer)
+        slots[2] = { kRef + 20000ULL, kRef + 10000ULL, true }; // half-written (end < begin)
+        slots[3] = { kRef + 30000ULL, kRef + 30100ULL, true }; // 0.01ms <= 0.1ms rejected
+        slots[4] = { kRef + 40000ULL, kRef + 120000ULL, false }; // invalid flag
+        const auto none = dynres::SelectFreshestD3D12Timestamp(slots, kRef, kFreq);
+        EXPECT_TRUE(!none.found);
+        EXPECT_EQ(none.lagFrames, 6U);
+
+        // Case B: 4 newer slots -> picks largest endTs (slots[4]: 12.5 ms) and lagFrames = 6 - 4 = 2
+        slots[1] = { kRef + 100000ULL, kRef + 180000ULL, true };  // 8.0 ms
+        slots[2] = { kRef + 200000ULL, kRef + 290000ULL, true };  // 9.0 ms
+        slots[3] = { kRef + 300000ULL, kRef + 410000ULL, true };  // 11.0 ms
+        slots[4] = { kRef + 420000ULL, kRef + 545000ULL, true };  // 12.5 ms (freshest)
+        slots[5] = { kRef + 550000ULL, kRef + 400000ULL, true };  // end not written yet
+        const auto best = dynres::SelectFreshestD3D12Timestamp(slots, kRef, kFreq);
+        EXPECT_TRUE(best.found);
+        EXPECT_NEAR(best.gpuMs, 12.5f, 0.001);
+        EXPECT_EQ(best.endTs, kRef + 545000ULL);
+        EXPECT_EQ(best.lagFrames, 2U);
+
+        // Zero ref / zero freq rejected
+        EXPECT_TRUE(!dynres::SelectFreshestD3D12Timestamp(slots, 0ULL, kFreq).found);
+        EXPECT_TRUE(!dynres::SelectFreshestD3D12Timestamp(slots, kRef, 0ULL).found);
+    }
+
+    // 8. Vanilla menu integration (Option B): ClassifyGameMenuDynRes & Mode=menu transitions
+    {
+        EXPECT_EQ(static_cast<int>(dynres::ClassifyGameMenuDynRes(
+                      false, 38.0f, 42.0f, 1.15f,
+                      38.0f, 42.0f, 1.15f, 34.0f, 36.0f, 1.25f)),
+                  static_cast<int>(dynres::GameMenuDynResState::Off));
+        EXPECT_EQ(static_cast<int>(dynres::ClassifyGameMenuDynRes(
+                      true, 38.0f, 42.0f, 1.15f,
+                      38.0f, 42.0f, 1.15f, 34.0f, 36.0f, 1.25f)),
+                  static_cast<int>(dynres::GameMenuDynResState::PrioritizeResolution));
+        EXPECT_EQ(static_cast<int>(dynres::ClassifyGameMenuDynRes(
+                      true, 34.0f, 36.0f, 1.25f,
+                      38.0f, 42.0f, 1.15f, 34.0f, 36.0f, 1.25f)),
+                  static_cast<int>(dynres::GameMenuDynResState::PrioritizeFramerate));
+        // Unknown active thresholds safely fall back to PrioritizeFramerate
+        EXPECT_EQ(static_cast<int>(dynres::ClassifyGameMenuDynRes(
+                      true, 20.0f, 25.0f, 1.10f,
+                      38.0f, 42.0f, 1.15f, 34.0f, 36.0f, 1.25f)),
+                  static_cast<int>(dynres::GameMenuDynResState::PrioritizeFramerate));
+
+        dynres::Config menuIni{};
+        menuIni.mode = dynres::DynResMode::Menu;
+        dynres::DynResController menuCtrl;
+        menuCtrl.Reset();
+
+        auto stepMenu = [&](float gpuMs, dynres::GameMenuDynResState st) {
+            dynres::DynResController::StepInput in{};
+            in.gpuMs             = gpuMs;
+            in.queryInvalid      = false;
+            in.engineFpsCap      = 90.0f;
+            in.baseImageScale    = 1.0f;
+            in.gpuLagFrames      = 3U;
+            in.isDuplicateSample = false;
+            in.menuState         = st;
+            return menuCtrl.Update(in, menuIni);
+        };
+
+        // In-game menu = Low/Mid/High (Off) -> stays idle at 1.00 even under 18ms spike
+        for (int i = 0; i < 12; ++i) {
+            const auto o = stepMenu(18.0f, dynres::GameMenuDynResState::Off);
+            EXPECT_TRUE(!o.controllerActive);
+            EXPECT_TRUE(!o.shouldApply);
+            EXPECT_NEAR(o.desiredScale, 1.00f, 0.001);
+        }
+
+        // Switch to Variable (Prioritize Framerate): activates and drops down to MinScale (0.70)
+        for (int i = 0; i < 8; ++i) {
+            const auto w = stepMenu(7.4f, dynres::GameMenuDynResState::PrioritizeFramerate);
+            EXPECT_TRUE(w.controllerActive);
+        }
+        for (int i = 0; i < 20; ++i) {
+            stepMenu(18.0f, dynres::GameMenuDynResState::PrioritizeFramerate);
+        }
+        EXPECT_NEAR(menuCtrl.CurrentScale(), 0.70f, 0.001);
+
+        // Switch to Variable (Prioritize Resolution): immediately clamps floor up to MinScaleResolution (0.82)
+        const auto toRes = stepMenu(18.0f, dynres::GameMenuDynResState::PrioritizeResolution);
+        EXPECT_TRUE(toRes.controllerActive);
+        EXPECT_TRUE(toRes.shouldApply);
+        EXPECT_NEAR(toRes.desiredScale, 0.82f, 0.001);
+
+        // Menu-driven Variable -> Low/Mid/High (Off): becomes inactive WITHOUT clobbering engine static scale
+        const auto off1 = stepMenu(10.0f, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(!off1.controllerActive);
+        EXPECT_TRUE(!off1.shouldApply);
+        EXPECT_TRUE(off1.desiredScale == 1.00f);
+
+        const auto off2 = stepMenu(18.0f, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(!off2.controllerActive);
+        EXPECT_TRUE(!off2.shouldApply);
+        EXPECT_TRUE(off2.desiredScale == 1.00f);
+
+        // F9 disable (enabled = false) while actively scaled in Variable MUST restore 1.00 once
+        for (int i = 0; i < 8; ++i) {
+            stepMenu(7.4f, dynres::GameMenuDynResState::PrioritizeFramerate);
+        }
+        for (int i = 0; i < 8; ++i) {
+            stepMenu(18.0f, dynres::GameMenuDynResState::PrioritizeFramerate);
+        }
+        EXPECT_TRUE(menuCtrl.CurrentScale() < 0.90f);
+
+        menuIni.enabled = false;
+        const auto f9Off1 = stepMenu(10.0f, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!f9Off1.controllerActive);
+        EXPECT_TRUE(f9Off1.shouldApply);
+        EXPECT_TRUE(f9Off1.desiredScale == 1.00f);
+        const auto f9Off2 = stepMenu(10.0f, dynres::GameMenuDynResState::PrioritizeFramerate);
+        EXPECT_TRUE(!f9Off2.controllerActive);
+        EXPECT_TRUE(!f9Off2.shouldApply);
+
+        // F10 cycle Fixed75 -> Menu(Off) MUST also restore 1.00 once (user-initiated mode switch, not game menu)
+        menuIni.enabled = true;
+        menuIni.mode    = dynres::DynResMode::Fixed75;
+        const auto fixedOn = stepMenu(8.0f, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(fixedOn.controllerActive);
+        EXPECT_TRUE(fixedOn.shouldApply);
+        EXPECT_NEAR(fixedOn.desiredScale, 0.75f, 0.001);
+
+        menuIni.mode = dynres::DynResMode::Menu;
+        const auto f10ToMenuOff1 = stepMenu(8.0f, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(!f10ToMenuOff1.controllerActive);
+        EXPECT_TRUE(f10ToMenuOff1.shouldApply);
+        EXPECT_TRUE(f10ToMenuOff1.desiredScale == 1.00f);
+        const auto f10ToMenuOff2 = stepMenu(8.0f, dynres::GameMenuDynResState::Off);
+        EXPECT_TRUE(!f10ToMenuOff2.controllerActive);
+        EXPECT_TRUE(!f10ToMenuOff2.shouldApply);
+    }
+}
+
+int g_chainedCalls = 0;
+
+int __fastcall Target6ArgOriginal(int x) {
+    return x + 10;
+}
+
+using HookStubFn = int(__fastcall*)(int);
+HookStubFn g_origA = nullptr;
+HookStubFn g_origB = nullptr;
+HookStubFn g_prevB = nullptr;
+
+int __fastcall DetourA(int x) {
+    return g_origA ? g_origA(x + 3) : x;
+}
+
+int __fastcall DetourB(int x) {
+    g_chainedCalls += 1;
+    return g_origB ? g_origB(x * 2) : x;
+}
+
+int __fastcall PreinstalledHookB(int x) {
+    g_chainedCalls += 100;
+    return g_prevB ? g_prevB(x + 1) : (x + 1);
+}
+
+void TestAtomicHook6AndChaining() {
+    auto* stubMem = reinterpret_cast<std::uint8_t*>(
+        ::VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    EXPECT_TRUE(stubMem != nullptr);
+    if (!stubMem) return;
+
+    const auto base = reinterpret_cast<std::uintptr_t>(stubMem);
+    EXPECT_TRUE(dynres::hook::InitArena(base, base + 4096));
+
+    // Stub A at +0x100 (8B aligned): 6-byte prologue (40 53 48 83 EC 20 = push rbx; sub rsp, 0x20)
+    // followed by `lea eax, [rcx + 7]; add rsp, 0x20; pop rbx; ret`
+    std::uint8_t* siteA = stubMem + 0x100;
+    const std::uint8_t orig6A[6] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20 };
+    std::memcpy(siteA, orig6A, 6);
+    const std::uint8_t bodyA[] = { 0x8D, 0x41, 0x07, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3 };
+    std::memcpy(siteA + 6, bodyA, sizeof(bodyA));
+
+    EXPECT_TRUE(dynres::hook::PrepareDetour(
+        reinterpret_cast<std::uintptr_t>(siteA),
+        6U,
+        reinterpret_cast<void*>(&DetourA),
+        reinterpret_cast<void**>(&g_origA),
+        orig6A));
+
+    // Stub B at +0x200: E9 -> in-page FF25 relay -> PreinstalledHookB -> Target6ArgOriginal
+    std::uint8_t* relayB = stubMem + 0x400;
+    relayB[0] = 0xFF; relayB[1] = 0x25;
+    relayB[2] = 0x00; relayB[3] = 0x00; relayB[4] = 0x00; relayB[5] = 0x00;
+    const auto prevAddr = reinterpret_cast<std::uint64_t>(&PreinstalledHookB);
+    std::memcpy(relayB + 6, &prevAddr, 8);
+
+    std::uint8_t* siteB = stubMem + 0x200;
+    std::memcpy(siteB, orig6A, 6);
+    g_prevB = &Target6ArgOriginal;
+    siteB[0] = 0xE9;
+    const auto relB = static_cast<std::int32_t>(
+        reinterpret_cast<std::intptr_t>(relayB) -
+        reinterpret_cast<std::intptr_t>(siteB + 5));
+    std::memcpy(siteB + 1, &relB, 4);
+
+    EXPECT_TRUE(dynres::hook::PrepareDetour(
+        reinterpret_cast<std::uintptr_t>(siteB),
+        6U,
+        reinterpret_cast<void*>(&DetourB),
+        reinterpret_cast<void**>(&g_origB),
+        orig6A));
+
+    EXPECT_TRUE(dynres::hook::FinalizeAndInstallAll());
+
+    // Verify 6th byte at siteA was NOP-padded cleanly & DetourA(5) -> origA(8) = 15
+    EXPECT_EQ(siteA[5], 0x90U);
+    const auto callA = reinterpret_cast<HookStubFn>(siteA);
+    EXPECT_EQ(callA(5), 15);
+
+    // Verify chained callB(5): DetourB(5) -> PreinstalledHookB(10) -> Target6ArgOriginal(11) = 21
+    g_chainedCalls = 0;
+    const auto callB = reinterpret_cast<HookStubFn>(siteB);
+    EXPECT_EQ(callB(5), 21);
+    EXPECT_EQ(g_chainedCalls, 101);
+
+    dynres::hook::RemoveAllHooks();
+    EXPECT_TRUE(std::memcmp(siteA, orig6A, 6) == 0);
+    ::VirtualFree(stubMem, 0, MEM_RELEASE);
+}
+
+} // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    TestProloguesAgainstTextBin();
+    TestConfigParsing();
+    TestDynResController();
+    TestAtomicHook6AndChaining();
+
+    std::printf("\nSummary: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

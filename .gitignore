@@ -1,0 +1,21 @@
+# Build artifacts & release packages
+build/
+dist/
+out/
+*.dll
+*.exe
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+*.iobj
+*.ipdb
+*.log
+*.prev.log
+__pycache__/
+*.pyc
+
+# IDE / editor files
+.vs/
+*.user
