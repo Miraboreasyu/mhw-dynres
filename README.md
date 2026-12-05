@@ -17,7 +17,7 @@
 | **CPU / GPU 解耦** | 把硬件 GPU 时间与 `mActualFps`、`Present` 等待混在一起判断 | 严格只看 **GPU 硬件帧耗时**，CPU 瓶颈帧绝不误伤画质 |
 | **时间戳延迟** | 只读 6 帧前已完成的查询结果（`+0x1F518`） | DX12 下直接读取映射回读环形区（`cD3DRender + 0x1670`），经严格单调性校验把延迟从 **6 帧压到 ~3 帧**（DX11 自动安全回退 `+0x1F518`） |
 | **突发特效尖峰** | 无快速通道，遇到炎妃/黑龙突然贴脸吐火掉帧明显 | **重度尖峰 1 帧快降通道**（默认 `>= 115%` 预算当帧直降最多 `0.18`）+ 滞回死区防抖 |
-| **可控性** | 无下限/阈值可调，绑定画质选项 | 原生接管游戏「可变」两档 + `mhw_dynres.ini` **0.5 秒热重载** + 热键即时开关/切档 |
+| **可控性** | 无下限/阈值可调，绑定画质选项 | 原生接管游戏「可变」两档 + `mhw_dynres.ini` **0.5 秒热重载** + 热键即时开关/切档 + 可选 **[`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay)** 统一面板实时调参与遥测 |
 
 ---
 
@@ -59,16 +59,31 @@
    如果你想在 **影像品质 = 高**（以便开启游戏自带 **`FidelityFX CAS`** 锐化抵消降分辨率微糊）下使用动态分辨率：
    - 游戏内按 **`F10`** 切到 `dynamic`（或在 `mhw_dynres.ini` 中设置 `Mode=dynamic`），即可在任意静态画质档位上运行 GPU 动态分辨率。
 
+### 可选：`mhw-overlay` 统一叠加层集成（v1.1.0+）
+
+本插件完全支持独立运行；如果同时安装了 **[`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay)**（`mhw_overlay.dll`，ABI v1），`mhw_dynres.dll` 会在运行时自动动态发现并接入统一叠加层（无硬依赖，未安装时 **100% 独立回退**，DLL 导入表仍保持零新增）：
+
+- **`DynRes` 面板标签页**（按 `F10` 或手柄 `LB + Start` 打开统一面板）：
+  - **实时遥测**：当前状态徽章（`ACTIVE` / `IDLE (MENU)` / `STANDBY` / `DISABLED`）、实时渲染缩放比例与内部渲染分辨率、当前帧率与目标预算、硬件 GPU 耗时（`EMA` / `Avg` / `Max` ms 及 DX12 / 引擎时间戳延迟帧数）、本次会话统计（`Drops` / `Severe Drops` / `Recovers` / `Min Scale`），以及缩放与 GPU 负载进度条。
+  - **实时调参**：总开关（`Enable DynRes`）、模式切换下拉框（`Menu` / `Dynamic` / `Fixed 85%` / `Fixed 75%` / `Fixed (Custom)`）、`Target FPS` / `Min Scale` / `Min Scale (Res)` / `Max Scale` / `Fixed Scale` 滑块，以及折叠式 `Advanced Tuning`（阈值、步长、冷却帧数、日志间隔）。
+  - **配置与统计操作**：一键 **`Save INI`**（保留原 `mhw_dynres.ini` 注释结构）、**`Reload INI`** 与 **`Reset Stats`**。
+- **可选角落 HUD 小组件（`DynRes Status Pill`）**：
+  - 默认关闭（`ShowHudPill=0`），避免无故遮挡游戏画面；开启后在右上角显示紧凑状态胶囊（状态灯 + 缩放百分比/分辨率 + GPU EMA 耗时）。
+  - 可在 **`DynRes`** 标签页的 `Show Corner HUD Pill` 或 **`Overlay -> HUD Widgets -> DynRes Status Pill`** 中随时开关，并支持透明度与 Clean Screenshot 隐藏。
+- **自动 `F10` 热键避让**：
+  - 当检测到已加载 `mhw_overlay.dll` 时，插件会自动抑制默认 `KeyCycleMode=F10` 的原始按键触发，避免与 `mhw-overlay` 的 **`F10` 面板开关**冲突（此时可直接在 `DynRes` 标签页切模式，或在 `mhw_dynres.ini` 中把 `KeyCycleMode` 改为其他按键）。
+  - 未安装 `mhw_overlay.dll` 时，`F9` / `F10` / `F11` 保持完整独立热键行为。
+
 ---
 
 ## 热键与配置（`mhw_dynres.ini`）
 
-修改 `nativePC\plugins\mhw_dynres.ini` 后约 **0.5 秒自动热重载**；热键仅在 **MHW 窗口处于前台焦点且未打开聊天输入框** 时生效：
+修改 `nativePC\plugins\mhw_dynres.ini` 后约 **0.5 秒自动热重载**；热键仅在 **MHW 窗口处于前台焦点、未打开聊天输入框且叠加层未接管键盘输入** 时生效：
 
 | 热键 | 功能 |
 | :--- | :--- |
 | **`F9`** | 总开关 ON / OFF（关闭时干净恢复 `1.000` 并透传原版逻辑） |
-| **`F10`** | 循环切换模式：`menu -> dynamic -> fixed_85 -> fixed_75 -> menu` |
+| **`F10`** | 循环切换模式：`menu -> dynamic -> fixed_85 -> fixed_75 -> menu`（当加载 `mhw_overlay.dll` 时自动抑制原始 `F10` 以避免与面板开关冲突；可在 `DynRes` 标签页切换或改绑 `KeyCycleMode`） |
 | **`F11`** | 立即重载 `mhw_dynres.ini` 并向 `mhw_dynres.log` 写入一条当前实时遥测 |
 
 ### 主要配置项
@@ -88,6 +103,7 @@
 | `SevereThresholdPct` / `SevereMaxDropStep` | `115` / `0.18` | 突发重度尖峰 1 帧快降阈值与单步最大降幅 |
 | `DropConfirmFrames` / `DropCooldownFrames` / `RecoverCooldownFrames` | `2` / `6` / `24` | 连续超预算确认帧数、缩放稳定冷却上限（自适应 `clamp(lag+1, 2, 6)`）与恢复稳定观察帧数 |
 | `TelemetryLogSec` | `10` | `mhw_dynres.log` 自动记录间隔（秒；`0` 为仅 `F11` 手动记录） |
+| `ShowHudPill` | `0` | 是否默认显示 `mhw-overlay` 角落状态胶囊 `DynRes Status Pill`（`0` 隐藏，`1` 显示；也可在 `DynRes` 或 `Overlay -> HUD Widgets` 中切换） |
 
 ---
 

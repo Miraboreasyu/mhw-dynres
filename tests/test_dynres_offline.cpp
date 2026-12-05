@@ -4,7 +4,9 @@
 #include "dynres_config.h"
 #include "dynres_controller.h"
 #include "dynres_hook.h"
+#include "dynres_overlay.h"
 #include "mhw_addresses.h"
+#include "mhw_overlay_api.h"
 
 #include <windows.h>
 #include <cmath>
@@ -175,6 +177,161 @@ void TestConfigParsing() {
     EXPECT_NEAR(nonFinite.targetFps, 0.0f, 0.001);
     EXPECT_NEAR(nonFinite.minScale, 0.50f, 0.001);
     EXPECT_NEAR(nonFinite.maxScale, 0.50f, 0.001);
+    EXPECT_TRUE(!nonFinite.showHudPill); // default OFF
+
+    // ShowHudPill default OFF, opt-in toggle & FormatConfigContent -> ParseConfigContent lossless round-trip
+    const dynres::Config defCfg{};
+    EXPECT_TRUE(!defCfg.showHudPill);
+    const std::string defFormatted = dynres::FormatConfigContent(defCfg);
+    EXPECT_TRUE(defFormatted.find("ShowHudPill=0") != std::string::npos);
+    EXPECT_TRUE(!dynres::ParseConfigContent(defFormatted).showHudPill);
+
+    const dynres::Config hudOff = dynres::ParseConfigContent("ShowHudPill=0\n");
+    EXPECT_TRUE(!hudOff.showHudPill);
+    const dynres::Config hudOn = dynres::ParseConfigContent("ShowHudPill=true\n");
+    EXPECT_TRUE(hudOn.showHudPill);
+    const dynres::Config hudOn1 = dynres::ParseConfigContent("ShowHudPill=1\n");
+    EXPECT_TRUE(hudOn1.showHudPill);
+
+    dynres::Config rt{};
+    rt.enabled               = false;
+    rt.mode                  = dynres::DynResMode::FixedCustom;
+    rt.targetFps             = 120.0f;
+    rt.minScale              = 0.68f;
+    rt.minScaleResolution    = 0.84f;
+    rt.maxScale              = 0.96f;
+    rt.fixedScale            = 0.77f;
+    rt.dropThresholdPct      = 91.0f;
+    rt.recoverThresholdPct   = 74.0f;
+    rt.maxDropStep           = 0.09f;
+    rt.recoverStep           = 0.03f;
+    rt.severeThresholdPct    = 125.0f;
+    rt.severeMaxDropStep     = 0.22f;
+    rt.dropConfirmFrames     = 3U;
+    rt.dropCooldownFrames    = 7U;
+    rt.recoverCooldownFrames = 32U;
+    rt.vkTogglePlugin        = VK_INSERT;
+    rt.vkCycleMode           = 0; // NONE
+    rt.vkReloadIni           = VK_F12;
+    rt.telemetryLogSec       = 25U;
+    rt.showHudPill           = true;
+
+    const std::string formatted = dynres::FormatConfigContent(rt);
+    EXPECT_TRUE(formatted.find("ShowHudPill=1") != std::string::npos);
+    EXPECT_TRUE(formatted.find("KeyCycleMode=NONE") != std::string::npos);
+    EXPECT_TRUE(formatted.find("KeyToggle=INSERT") != std::string::npos);
+
+    const dynres::Config parsedRt = dynres::ParseConfigContent(formatted);
+    EXPECT_EQ(parsedRt.enabled ? 1 : 0, rt.enabled ? 1 : 0);
+    EXPECT_EQ(static_cast<int>(parsedRt.mode), static_cast<int>(rt.mode));
+    EXPECT_NEAR(parsedRt.targetFps, rt.targetFps, 0.001);
+    EXPECT_NEAR(parsedRt.minScale, rt.minScale, 0.001);
+    EXPECT_NEAR(parsedRt.minScaleResolution, rt.minScaleResolution, 0.001);
+    EXPECT_NEAR(parsedRt.maxScale, rt.maxScale, 0.001);
+    EXPECT_NEAR(parsedRt.fixedScale, rt.fixedScale, 0.001);
+    EXPECT_NEAR(parsedRt.dropThresholdPct, rt.dropThresholdPct, 0.001);
+    EXPECT_NEAR(parsedRt.recoverThresholdPct, rt.recoverThresholdPct, 0.001);
+    EXPECT_NEAR(parsedRt.maxDropStep, rt.maxDropStep, 0.001);
+    EXPECT_NEAR(parsedRt.recoverStep, rt.recoverStep, 0.001);
+    EXPECT_NEAR(parsedRt.severeThresholdPct, rt.severeThresholdPct, 0.001);
+    EXPECT_NEAR(parsedRt.severeMaxDropStep, rt.severeMaxDropStep, 0.001);
+    EXPECT_EQ(parsedRt.dropConfirmFrames, rt.dropConfirmFrames);
+    EXPECT_EQ(parsedRt.dropCooldownFrames, rt.dropCooldownFrames);
+    EXPECT_EQ(parsedRt.recoverCooldownFrames, rt.recoverCooldownFrames);
+    EXPECT_EQ(parsedRt.vkTogglePlugin, rt.vkTogglePlugin);
+    EXPECT_EQ(parsedRt.vkCycleMode, rt.vkCycleMode);
+    EXPECT_EQ(parsedRt.vkReloadIni, rt.vkReloadIni);
+    EXPECT_EQ(parsedRt.telemetryLogSec, rt.telemetryLogSec);
+    EXPECT_EQ(parsedRt.showHudPill ? 1 : 0, rt.showHudPill ? 1 : 0);
+}
+
+void TestOverlayIntegrationHelpers() {
+    // 1. ABI v1 header sanity
+    static_assert(MHW_OVERLAY_API_VERSION == 1U, "Expected mhw_overlay ABI v1");
+    static_assert(offsetof(MhwOverlayUiApi, BeginHudWidget) > 0, "BeginHudWidget present");
+    static_assert(offsetof(MhwOverlayUiApi, EndHudWidget) > offsetof(MhwOverlayUiApi, BeginHudWidget), "EndHudWidget follows BeginHudWidget");
+    EXPECT_TRUE(!MhwOverlay_ValidateApi(nullptr));
+
+    // 2. F10 hotkey coexistence matrix
+    // Standalone (mhw_overlay absent): F9, F10, F11 all active
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F9, false, false));
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F10, false, false));
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F11, false, false));
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(0, false, false));
+
+    // Overlay active, panel closed: F10 MUST be suppressed; F9, F11 & custom non-F10 binding still work
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(VK_F10, true, false));
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F9, true, false));
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F11, true, false));
+    EXPECT_TRUE(!dynres::overlay::ShouldSuppressRawHotkey(VK_F8, true, false));
+
+    // Overlay panel open (capturing keyboard): all raw hotkeys suppressed
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(VK_F8, true, true));
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(VK_F9, true, true));
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(VK_F10, true, true));
+    EXPECT_TRUE(dynres::overlay::ShouldSuppressRawHotkey(VK_F11, true, true));
+
+    // 3. Corner HUD pill text formatting
+    char buf[128]{};
+    dynres::overlay::LiveStats s{};
+    s.enabled          = true;
+    s.controllerActive = true;
+    s.currentScale     = 1.00f;
+    s.vpW              = 3840U;
+    s.vpH              = 2160U;
+    s.scaledW          = 3840U;
+    s.scaledH          = 2160U;
+    s.hasValidGpu      = true;
+    s.emaGpuMs         = 8.1f;
+    dynres::overlay::FormatHudPillText(s, buf, sizeof(buf));
+    EXPECT_TRUE(std::strcmp(buf, "DynRes 100% (3840x2160) | GPU 8.1ms") == 0);
+
+    s.currentScale = 0.85f;
+    s.scaledW      = 3264U;
+    s.scaledH      = 1836U;
+    s.emaGpuMs     = 9.4f;
+    dynres::overlay::FormatHudPillText(s, buf, sizeof(buf));
+    EXPECT_TRUE(std::strcmp(buf, "DynRes 85% (3264x1836) | GPU 9.4ms") == 0);
+
+    s.controllerActive = false;
+    s.waitingForFpsCap = true;
+    s.currentScale     = 1.00f;
+    s.scaledW          = 3840U;
+    s.scaledH          = 2160U;
+    dynres::overlay::FormatHudPillText(s, buf, sizeof(buf));
+    EXPECT_TRUE(std::strcmp(buf, "DynRes STBY 100% (3840x2160) | GPU 9.4ms") == 0);
+
+    s.enabled     = false;
+    s.hasValidGpu = false;
+    dynres::overlay::FormatHudPillText(s, buf, sizeof(buf));
+    EXPECT_TRUE(std::strcmp(buf, "DynRes OFF (3840x2160) | GPU --.-ms") == 0);
+
+    // 4. HUD layer registration flags: default OFF (opt-in only)
+    const std::uint32_t defaultFlags = dynres::overlay::ComputeHudLayerFlags(false);
+    EXPECT_EQ(defaultFlags,
+              static_cast<std::uint32_t>(kMhwOverlayLayerFlagHideInCleanShot |
+                                         kMhwOverlayLayerFlagAllowOpacity));
+    EXPECT_EQ(defaultFlags & kMhwOverlayLayerFlagVisibleByDefault, 0U);
+
+    const std::uint32_t optInFlags = dynres::overlay::ComputeHudLayerFlags(true);
+    EXPECT_EQ(optInFlags,
+              static_cast<std::uint32_t>(kMhwOverlayLayerFlagHideInCleanShot |
+                                         kMhwOverlayLayerFlagAllowOpacity |
+                                         kMhwOverlayLayerFlagVisibleByDefault));
+    EXPECT_TRUE((optInFlags & kMhwOverlayLayerFlagVisibleByDefault) != 0U);
+
+    // 5. Graceful standalone fallback when mhw_overlay.dll is absent
+    dynres::overlay::HostBridge emptyBridge{};
+    dynres::overlay::Initialize(emptyBridge);
+    for (int i = 0; i < 65; ++i) {
+        dynres::overlay::TickLazyAcquire(false);
+    }
+    EXPECT_TRUE(!dynres::overlay::IsOverlayAcquired());
+    EXPECT_TRUE(!dynres::overlay::IsOverlayCapturingKeyboard());
+    dynres::overlay::SyncHudLayerVisibility(true);
+    dynres::overlay::SyncHudLayerVisibility(false);
+    dynres::overlay::Shutdown();
+    EXPECT_TRUE(!dynres::overlay::IsOverlayAcquired());
 }
 
 void TestDynResController() {
@@ -739,6 +896,7 @@ int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     TestProloguesAgainstTextBin();
     TestConfigParsing();
+    TestOverlayIntegrationHelpers();
     TestDynResController();
     TestAtomicHook6AndChaining();
 

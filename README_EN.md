@@ -17,7 +17,7 @@ Disassembly of `sMhRender::updateDynamicResolution` (`0x14229ED30`) and the grap
 | **CPU / GPU Separation** | Mixes GPU time with `mActualFps` and present-stall timing | Driven **strictly by hardware GPU frame time** — never drops resolution during CPU-bound stalls |
 | **Timestamp Latency** | Reads a **6-frame-stale** query slot (`+0x1F518`) | On DX12, reads directly from MHW's persistently mapped timestamp readback ring (`cD3DRender + 0x1670`) with strict monotonicity validation (~**3 frames lag**; clean fallback to `+0x1F518` on DX11) |
 | **Sudden VFX Spikes** | Slow single-step reaction during Fatalis / Lunastra breath explosions | **1-frame severe-spike fast drop** (`>= 115%` budget triggers up to `-0.18` immediately) + hysteresis deadband |
-| **Customizability** | No floor, no threshold tuning, locked behind losing `Image Quality = High` | Natively hijacks in-game **Variable** presets (`Mode=menu`) + `0.5s` hot-reloadable `mhw_dynres.ini` + hotkeys |
+| **Customizability** | No floor, no threshold tuning, locked behind losing `Image Quality = High` | Natively hijacks in-game **Variable** presets (`Mode=menu`) + `0.5s` hot-reloadable `mhw_dynres.ini` + hotkeys + optional **[`mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay)** live UI & telemetry |
 
 ---
 
@@ -58,16 +58,31 @@ Tested on **RX 9070 XT, 3840×2160 HDR, DirectX 12, 90 FPS cap** during full Fat
    To pair dynamic scaling with MHW's built-in **High** preset and **FidelityFX CAS** sharpening:
    - Press **`F10`** in-game to cycle to `dynamic`, or set `Mode=dynamic` in `mhw_dynres.ini`.
 
+### Optional: `mhw-overlay` Unified Overlay Integration (v1.1.0+)
+
+`mhw-dynres` works **100% standalone**, with zero hard dependency on any overlay DLL. When **[`Miraboreasyu/mhw-overlay`](https://github.com/Miraboreasyu/mhw-overlay)** (`mhw_overlay.dll`, ABI v1) is also installed, `mhw_dynres.dll` discovers it dynamically at runtime (keeping its minimal `KERNEL32.dll` + `USER32.dll` import table unchanged):
+
+- **`DynRes` Tab** (open the unified panel with `F10` or gamepad `LB + Start`):
+  - **Live Telemetry**: status pill (`ACTIVE` / `IDLE (MENU)` / `STANDBY` / `DISABLED`), real-time render scale & internal resolution, current FPS & target budget, hardware GPU timing (`EMA` / `Avg` / `Max` ms + DX12 / engine timestamp lag), session counters (`Drops`, `Severe Drops`, `Recovers`, `Min Scale`), plus live scale & GPU load progress bars.
+  - **Live Controls**: `Enable DynRes` toggle, `Mode` selector (`Menu (Follow Game)`, `Dynamic (Always On)`, `Fixed 85%`, `Fixed 75%`, `Fixed (Custom)`), `Target FPS` / `Min Scale` / `Min Scale (Res)` / `Max Scale` / `Fixed Scale` sliders, and collapsible `Advanced Tuning` (thresholds, steps, cooldowns, log interval).
+  - **INI & Session Actions**: **`Save INI`** (preserves existing comments/formatting in `mhw_dynres.ini`), **`Reload INI`**, and **`Reset Stats`**.
+- **Opt-In Corner HUD Widget (`DynRes Status Pill`)**:
+  - Hidden by default (`ShowHudPill=0`) to keep the screen uncluttered; when enabled, shows a compact top-right status pill (status dot, render scale & internal resolution, GPU EMA ms).
+  - Toggleable from **`DynRes`** (`Show Corner HUD Pill`) or **`Overlay -> HUD Widgets -> DynRes Status Pill`**, with full layer opacity and Clean Screenshot support.
+- **Automatic `F10` Hotkey Coexistence**:
+  - When `mhw_overlay.dll` is loaded, raw `F10` (`KeyCycleMode=F10`) is automatically suppressed so it never conflicts with `mhw-overlay`'s **`F10` panel toggle** (switch modes via the `DynRes` tab, or rebind `KeyCycleMode` in `mhw_dynres.ini` to a non-`F10` key).
+  - When `mhw_overlay.dll` is absent, `mhw-dynres` falls back seamlessly to standalone mode with full `F9` / `F10` / `F11` hotkey support.
+
 ---
 
 ## Hotkeys & Configuration (`mhw_dynres.ini`)
 
-Edits to `nativePC\plugins\mhw_dynres.ini` auto-reload within ~0.5s. Hotkeys trigger only while the MHW window has foreground focus and chat/text input is closed:
+Edits to `nativePC\plugins\mhw_dynres.ini` auto-reload within ~0.5s. Hotkeys trigger only while the MHW window has foreground focus, chat/text input is closed, and no overlay panel is capturing keyboard input:
 
 | Hotkey | Action |
 | :--- | :--- |
 | **`F9`** | Master toggle ON / OFF (OFF cleanly restores `1.000` scale and passes through) |
-| **`F10`** | Cycle mode: `menu -> dynamic -> fixed_85 -> fixed_75 -> menu` |
+| **`F10`** | Cycle mode: `menu -> dynamic -> fixed_85 -> fixed_75 -> menu` (automatically suppressed when `mhw_overlay.dll` is loaded to avoid colliding with the `F10` panel toggle; switch mode in the `DynRes` tab or rebind `KeyCycleMode`) |
 | **`F11`** | Force-reload `mhw_dynres.ini` & flush live telemetry to `mhw_dynres.log` |
 
 ### Key Settings
@@ -87,6 +102,7 @@ Edits to `nativePC\plugins\mhw_dynres.ini` auto-reload within ~0.5s. Hotkeys tri
 | `SevereThresholdPct` / `SevereMaxDropStep` | `115` / `0.18` | 1-frame immediate fast-drop threshold & max step for sudden GPU spikes |
 | `DropConfirmFrames` / `DropCooldownFrames` / `RecoverCooldownFrames` | `2` / `6` / `24` | Confirmation streak, settle window cap (`clamp(lag+1, 2, 6)`), and recovery stability window |
 | `TelemetryLogSec` | `10` | Periodic stats interval in `mhw_dynres.log` (`0` = manual `F11` only) |
+| `ShowHudPill` | `0` | Default visibility of the `mhw-overlay` corner widget `DynRes Status Pill` (`0` hidden, `1` visible; also toggleable in `DynRes` or `Overlay -> HUD Widgets`) |
 
 ---
 

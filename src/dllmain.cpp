@@ -8,15 +8,17 @@
 //
 //  Hotkeys (when MHW window is focused and chat/text input is closed):
 //    F9  : Toggle ON / OFF (OFF restores native 1.00 scale cleanly)
-//    F10 : Cycle Mode (menu -> dynamic -> fixed_85 -> fixed_75 -> menu)
+//    F10 : Cycle Mode in standalone mode (suppressed when mhw_overlay.dll owns F10)
 //    F11 : Reload mhw_dynres.ini & log current GPU / resolution telemetry
 // ============================================================================
 #include "dynres_config.h"
 #include "dynres_controller.h"
 #include "dynres_hook.h"
+#include "dynres_overlay.h"
 #include "mhw_addresses.h"
 
 #include <windows.h>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,19 +35,106 @@ std::uintptr_t           g_exeEnd           = 0;
 UpdateDynResFn           g_origUpdateDynRes = nullptr;
 SetContentScaleFn        g_setContentScale  = nullptr;
 
-std::mutex               g_stateMx;
-dynres::Config           g_cfg{};
-dynres::DynResController g_dynRes{};
+std::mutex                  g_stateMx;
+dynres::Config              g_cfg{};
+dynres::DynResController    g_dynRes{};
+dynres::overlay::LiveStats  g_liveStats{};
+std::atomic<bool>           g_showHudPillAtomic{false};
 
-std::uint64_t            g_frameCount         = 0ULL;
-std::uint32_t            g_iniPollDiv         = 0U;
-std::uint8_t             g_prevHotkeyState    = 0U;
-std::uint64_t            g_lastTelemetryTick  = 0ULL;
-std::uint64_t            g_lastTelemetryFrame = 0ULL;
-std::uint64_t            g_lastFreshEndTs     = 0ULL;
-bool                     g_hasMenuState       = false;
-dynres::GameMenuDynResState g_lastMenuState   = dynres::GameMenuDynResState::Off;
-bool                     g_loggedUnlimitedHint = false;
+constexpr std::size_t       kGpuWindowSize       = 60U;
+float                       g_gpuWindow[kGpuWindowSize]{};
+std::size_t                 g_gpuWindowCount     = 0U;
+std::size_t                 g_gpuWindowCursor    = 0U;
+
+std::uint64_t               g_frameCount         = 0ULL;
+std::uint32_t               g_iniPollDiv         = 0U;
+std::uint8_t                g_prevHotkeyState    = 0U;
+std::uint64_t               g_lastTelemetryTick  = 0ULL;
+std::uint64_t               g_lastTelemetryFrame = 0ULL;
+std::uint64_t               g_fpsWindowTick      = 0ULL;
+std::uint64_t               g_fpsWindowFrame     = 0ULL;
+float                       g_smoothedFps        = 0.0f;
+std::uint64_t               g_lastFreshEndTs     = 0ULL;
+bool                        g_hasMenuState       = false;
+dynres::GameMenuDynResState g_lastMenuState      = dynres::GameMenuDynResState::Off;
+bool                        g_loggedUnlimitedHint = false;
+bool                        g_loggedF10OverlaySuppress = false;
+
+void ResetLiveStatsLocked() noexcept {
+    g_gpuWindowCount  = 0U;
+    g_gpuWindowCursor = 0U;
+    g_liveStats.sessionMinScale  = g_liveStats.currentScale;
+    g_liveStats.totalDrops       = 0ULL;
+    g_liveStats.totalSevereDrops = 0ULL;
+    g_liveStats.totalRecovers    = 0ULL;
+    g_liveStats.avgGpuMs         = 0.0f;
+    g_liveStats.maxGpuMs         = 0.0f;
+    g_liveStats.hasValidGpu      = false;
+}
+
+void PushGpuWindowSampleLocked(float gpuMs) noexcept {
+    g_gpuWindow[g_gpuWindowCursor] = gpuMs;
+    g_gpuWindowCursor = (g_gpuWindowCursor + 1U) % kGpuWindowSize;
+    if (g_gpuWindowCount < kGpuWindowSize) {
+        ++g_gpuWindowCount;
+    }
+    double sum = 0.0;
+    float mx = 0.0f;
+    for (std::size_t i = 0U; i < g_gpuWindowCount; ++i) {
+        const float v = g_gpuWindow[i];
+        sum += static_cast<double>(v);
+        if (v > mx) mx = v;
+    }
+    g_liveStats.avgGpuMs    = (g_gpuWindowCount > 0U) ? static_cast<float>(sum / static_cast<double>(g_gpuWindowCount)) : 0.0f;
+    g_liveStats.maxGpuMs    = mx;
+    g_liveStats.hasValidGpu = (g_gpuWindowCount > 0U);
+}
+
+void BridgeGetState(dynres::Config& outCfg, dynres::overlay::LiveStats& outStats) {
+    std::lock_guard<std::mutex> lk(g_stateMx);
+    outCfg   = g_cfg;
+    outStats = g_liveStats;
+}
+
+void BridgeApplyConfig(const dynres::Config& newCfg, const char* logReason) {
+    dynres::Config clean = newCfg;
+    dynres::FinalizeConfigBounds(clean);
+    {
+        std::lock_guard<std::mutex> lk(g_stateMx);
+        g_cfg = clean;
+        g_liveStats.enabled = clean.enabled;
+        g_liveStats.mode    = clean.mode;
+    }
+    g_showHudPillAtomic.store(clean.showHudPill, std::memory_order_relaxed);
+    if (logReason && logReason[0] != '\0') {
+        dynres::Log("%s (enabled=%d mode=%s)",
+                    logReason,
+                    clean.enabled ? 1 : 0,
+                    dynres::DynResModeName(clean.mode));
+    }
+}
+
+bool BridgeSaveIni(const dynres::Config& cfg) {
+    return dynres::SaveConfig(cfg);
+}
+
+bool BridgeReloadIni(dynres::Config& outCfg) {
+    dynres::Config loaded = dynres::LoadConfig();
+    {
+        std::lock_guard<std::mutex> lk(g_stateMx);
+        g_cfg = loaded;
+        g_liveStats.enabled = loaded.enabled;
+        g_liveStats.mode    = loaded.mode;
+    }
+    g_showHudPillAtomic.store(loaded.showHudPill, std::memory_order_relaxed);
+    outCfg = loaded;
+    return true;
+}
+
+void BridgeResetStats() {
+    std::lock_guard<std::mutex> lk(g_stateMx);
+    ResetLiveStatsLocked();
+}
 
 inline bool IsCanonicalPtr(std::uintptr_t p) noexcept {
     return p >= 0x100000ULL && p <= 0x00007FFFFFFF0000ULL;
@@ -347,10 +436,21 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
         static_cast<unsigned long long>(tele.scaleRecovers));
 }
 
-bool PollHotkeysAndIni(dynres::Config& outCfg, bool& outForceLog) {
-    outForceLog = false;
+bool PollHotkeysAndIni(dynres::Config& outCfg,
+                       bool&           outForceLog,
+                       bool            overlayActive,
+                       bool            overlayCapturingKb,
+                       bool&           outShowHudChanged) {
+    outForceLog       = false;
+    outShowHudChanged = false;
+    const bool prevShowHud = g_cfg.showHudPill;
+
     if ((++g_iniPollDiv % 30U) == 0U) {
-        dynres::HotReloadConfigIfChanged(g_cfg);
+        if (dynres::HotReloadConfigIfChanged(g_cfg)) {
+            if (g_cfg.showHudPill != prevShowHud) {
+                outShowHudChanged = true;
+            }
+        }
     }
 
     const HWND hwnd = GetGameSwapHwnd();
@@ -360,17 +460,27 @@ bool PollHotkeysAndIni(dynres::Config& outCfg, bool& outForceLog) {
         return false;
     }
 
-    auto keyDown = [](int vk) noexcept -> bool {
-        return vk > 0 && vk < 256 && ((::GetAsyncKeyState(vk) & 0x8000) != 0);
+    auto keyDownAllowed = [overlayActive](int vk) noexcept -> bool {
+        if (dynres::overlay::ShouldSuppressRawHotkey(vk, overlayActive, false)) {
+            return false;
+        }
+        return (::GetAsyncKeyState(vk) & 0x8000) != 0;
     };
 
     std::uint8_t curState = 0U;
-    if (keyDown(g_cfg.vkTogglePlugin)) curState |= 0x01U;
-    if (keyDown(g_cfg.vkCycleMode))    curState |= 0x02U;
-    if (keyDown(g_cfg.vkReloadIni))    curState |= 0x04U;
+    if (keyDownAllowed(g_cfg.vkTogglePlugin)) curState |= 0x01U;
+    if (keyDownAllowed(g_cfg.vkCycleMode))    curState |= 0x02U;
+    if (keyDownAllowed(g_cfg.vkReloadIni))    curState |= 0x04U;
 
     const std::uint8_t rising = static_cast<std::uint8_t>(curState & ~g_prevHotkeyState);
     g_prevHotkeyState = curState;
+
+    // While the unified overlay panel is open and capturing keyboard input,
+    // keep edge state synced without firing raw background hotkeys.
+    if (overlayCapturingKb) {
+        outCfg = g_cfg;
+        return false;
+    }
 
     if ((rising & 0x01U) != 0U) {
         g_cfg.enabled = !g_cfg.enabled;
@@ -394,6 +504,9 @@ bool PollHotkeysAndIni(dynres::Config& outCfg, bool& outForceLog) {
 
     if ((rising & 0x04U) != 0U) {
         g_cfg = dynres::LoadConfig();
+        if (g_cfg.showHudPill != prevShowHud) {
+            outShowHudChanged = true;
+        }
         outForceLog = true;
     }
 
@@ -402,18 +515,33 @@ bool PollHotkeysAndIni(dynres::Config& outCfg, bool& outForceLog) {
 }
 
 void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
+    // Lazy overlay acquisition runs outside g_stateMx to prevent lock-order inversions.
+    dynres::overlay::TickLazyAcquire(g_showHudPillAtomic.load(std::memory_order_relaxed));
+    const bool overlayActive      = dynres::overlay::IsOverlayAcquired();
+    const bool overlayCapturingKb = overlayActive ? dynres::overlay::IsOverlayCapturingKeyboard() : false;
+
     const RenderSnapshot snap = ReadRenderStateSEH(sMhRender);
     const float engineCap = ReadEngineFpsCapSEH();
 
     dynres::Config cfgCopy{};
-    bool forceLog = false;
+    bool forceLog       = false;
+    bool showHudChanged = false;
     dynres::DynResTelemetry teleSnap{};
     dynres::DynResController::StepOutput step{};
 
     {
         std::lock_guard<std::mutex> lk(g_stateMx);
         const std::uint64_t frameNow = ++g_frameCount;
-        PollHotkeysAndIni(cfgCopy, forceLog);
+
+        if (overlayActive && !g_loggedF10OverlaySuppress &&
+            g_cfg.vkCycleMode == dynres::overlay::kOverlayPanelDefaultVk) {
+            g_loggedF10OverlaySuppress = true;
+            dynres::Log("hotkey: mhw_overlay active -> raw F10 CycleMode suppressed "
+                        "(use DynRes tab or rebind KeyCycleMode to a non-F10 key)");
+        }
+
+        PollHotkeysAndIni(cfgCopy, forceLog, overlayActive, overlayCapturingKb, showHudChanged);
+        g_showHudPillAtomic.store(cfgCopy.showHudPill, std::memory_order_relaxed);
 
         dynres::DynResController::StepInput in{};
         in.gpuMs          = snap.gpuMs;
@@ -442,7 +570,71 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
                         dynres::DynResModeName(cfgCopy.mode));
         }
 
+        const dynres::DynResTelemetry preTele = g_dynRes.PeekTelemetry();
         step = g_dynRes.Update(in, cfgCopy);
+        const dynres::DynResTelemetry postTele = g_dynRes.PeekTelemetry();
+
+        if (postTele.scaleDrops > preTele.scaleDrops) {
+            g_liveStats.totalDrops += (postTele.scaleDrops - preTele.scaleDrops);
+        }
+        if (postTele.severeDrops > preTele.severeDrops) {
+            g_liveStats.totalSevereDrops += (postTele.severeDrops - preTele.severeDrops);
+        }
+        if (postTele.scaleRecovers > preTele.scaleRecovers) {
+            g_liveStats.totalRecovers += (postTele.scaleRecovers - preTele.scaleRecovers);
+        }
+        if (postTele.validGpuSamples > preTele.validGpuSamples) {
+            PushGpuWindowSampleLocked(in.gpuMs);
+        }
+
+        const std::uint64_t nowMs = ::GetTickCount64();
+        if (g_fpsWindowTick == 0ULL) {
+            g_fpsWindowTick  = nowMs;
+            g_fpsWindowFrame = frameNow;
+        } else if (nowMs >= g_fpsWindowTick + 350ULL) {
+            const std::uint64_t dtMs = nowMs - g_fpsWindowTick;
+            const std::uint64_t dF   = (frameNow > g_fpsWindowFrame) ? (frameNow - g_fpsWindowFrame) : 0ULL;
+            if (dtMs > 0ULL && dF > 0ULL) {
+                g_smoothedFps = static_cast<float>(static_cast<double>(dF) * 1000.0 / static_cast<double>(dtMs));
+            }
+            g_fpsWindowTick  = nowMs;
+            g_fpsWindowFrame = frameNow;
+        }
+
+        const float shownScale = (snap.ok && std::isfinite(snap.curApplied) &&
+                                  snap.curApplied >= 0.45f && snap.curApplied <= 1.0f)
+            ? snap.curApplied
+            : step.desiredScale;
+        const std::uint32_t vpW = snap.ok ? snap.vpW : g_liveStats.vpW;
+        const std::uint32_t vpH = snap.ok ? snap.vpH : g_liveStats.vpH;
+        const std::uint32_t scaledW = (vpW >= 16U)
+            ? (static_cast<std::uint32_t>(static_cast<float>(vpW) * shownScale) & ~15U)
+            : vpW;
+        const std::uint32_t scaledH = (vpH > 0U)
+            ? static_cast<std::uint32_t>(static_cast<float>(vpH) * shownScale)
+            : vpH;
+
+        g_liveStats.enabled            = cfgCopy.enabled;
+        g_liveStats.mode               = cfgCopy.mode;
+        g_liveStats.menuState          = snap.menuState;
+        g_liveStats.controllerActive   = step.controllerActive;
+        g_liveStats.waitingForFpsCap   = step.waitingForFpsCap;
+        g_liveStats.usedFreshD3D12     = snap.usedFreshD3D12;
+        g_liveStats.currentScale       = shownScale;
+        g_liveStats.desiredScale       = step.desiredScale;
+        if (shownScale < g_liveStats.sessionMinScale) {
+            g_liveStats.sessionMinScale = shownScale;
+        }
+        g_liveStats.vpW                = vpW;
+        g_liveStats.vpH                = vpH;
+        g_liveStats.scaledW            = scaledW;
+        g_liveStats.scaledH            = scaledH;
+        g_liveStats.effectiveTargetFps = step.effectiveTargetFps;
+        g_liveStats.engineFpsCap       = engineCap;
+        g_liveStats.currentFps         = g_smoothedFps;
+        g_liveStats.lastGpuMs          = postTele.lastGpuMs;
+        g_liveStats.emaGpuMs           = postTele.lastEmaGpuMs;
+        g_liveStats.gpuLagFrames       = snap.gpuLagFrames;
 
         if (step.waitingForFpsCap) {
             if (!g_loggedUnlimitedHint) {
@@ -456,7 +648,6 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
             g_loggedUnlimitedHint = false;
         }
 
-        const std::uint64_t nowMs = ::GetTickCount64();
         if (forceLog ||
             (cfgCopy.telemetryLogSec > 0U &&
              (nowMs - g_lastTelemetryTick) >= static_cast<std::uint64_t>(cfgCopy.telemetryLogSec) * 1000ULL)) {
@@ -464,6 +655,10 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
             FlushTelemetryLog(cfgCopy, teleSnap, snap.menuState, step.effectiveTargetFps, engineCap,
                               step.waitingForFpsCap, snap.vpW, snap.vpH, snap.curApplied, nowMs, frameNow);
         }
+    }
+
+    if (showHudChanged) {
+        dynres::overlay::SyncHudLayerVisibility(cfgCopy.showHudPill);
     }
 
     if (!step.controllerActive) {
@@ -523,13 +718,31 @@ bool InitializePlugin() {
         std::lock_guard<std::mutex> lk(g_stateMx);
         g_cfg = dynres::LoadConfig();
         g_dynRes.Reset();
-        g_lastTelemetryTick  = ::GetTickCount64();
-        g_lastTelemetryFrame = 0ULL;
-        g_lastFreshEndTs     = 0ULL;
-        g_hasMenuState        = false;
-        g_lastMenuState       = dynres::GameMenuDynResState::Off;
-        g_loggedUnlimitedHint = false;
+        g_liveStats                  = dynres::overlay::LiveStats{};
+        g_liveStats.enabled          = g_cfg.enabled;
+        g_liveStats.mode             = g_cfg.mode;
+        g_showHudPillAtomic.store(g_cfg.showHudPill, std::memory_order_relaxed);
+        g_gpuWindowCount             = 0U;
+        g_gpuWindowCursor            = 0U;
+        g_lastTelemetryTick          = ::GetTickCount64();
+        g_lastTelemetryFrame         = 0ULL;
+        g_fpsWindowTick              = 0ULL;
+        g_fpsWindowFrame             = 0ULL;
+        g_smoothedFps                = 0.0f;
+        g_lastFreshEndTs             = 0ULL;
+        g_hasMenuState               = false;
+        g_lastMenuState              = dynres::GameMenuDynResState::Off;
+        g_loggedUnlimitedHint        = false;
+        g_loggedF10OverlaySuppress   = false;
     }
+
+    dynres::overlay::HostBridge bridge{};
+    bridge.getState    = &BridgeGetState;
+    bridge.applyConfig = &BridgeApplyConfig;
+    bridge.saveIni     = &BridgeSaveIni;
+    bridge.reloadIni   = &BridgeReloadIni;
+    bridge.resetStats  = &BridgeResetStats;
+    dynres::overlay::Initialize(bridge);
 
     const auto& scaleSpec = dynres::addr::kPrologueChecks[1];
     const std::uintptr_t scaleAddr = g_exeBase + scaleSpec.rva;
@@ -584,6 +797,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         HANDLE h = ::CreateThread(nullptr, 0, &InitThreadProc, nullptr, 0, nullptr);
         if (h) ::CloseHandle(h);
     } else if (reason == DLL_PROCESS_DETACH && lpReserved == nullptr) {
+        dynres::overlay::Shutdown();
         dynres::hook::RemoveAllHooks();
         dynres::Log("mhw_dynres unloaded");
         dynres::CloseLog();

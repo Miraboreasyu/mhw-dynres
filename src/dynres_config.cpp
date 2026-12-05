@@ -196,10 +196,55 @@ void ApplyKeyValue(const std::string& key, const std::string& val, Config& cfg) 
         cfg.vkReloadIni = ParseVirtualKey(val, cfg.vkReloadIni);
     } else if (key == "TELEMETRYLOGSEC" || key == "TELEMETRY_LOG_SEC" || key == "LOGINTERVALSEC") {
         cfg.telemetryLogSec = ClampU32(std::atoi(val.c_str()), 0U, 300U);
+    } else if (key == "SHOWHUDPILL" || key == "SHOW_HUD_PILL" || key == "HUDPILL" || key == "HUD_PILL") {
+        cfg.showHudPill = ParseBoolVal(val);
     }
 }
 
+void LogConfigSummary(const char* verb, const Config& cfg) {
+    Log("config: %s (enabled=%d mode=%s targetFps=%.0f scale=[%.2f..%.2f] minRes=%.2f fixed=%.2f "
+        "thr=[%.0f%%..%.0f%%] step=[%.2f/+%.2f] sev=%.0f%%/%.2f win=[%u/%u/%u] hudPill=%d)",
+        verb,
+        cfg.enabled ? 1 : 0,
+        DynResModeName(cfg.mode),
+        cfg.targetFps,
+        cfg.minScale,
+        cfg.maxScale,
+        cfg.minScaleResolution,
+        cfg.fixedScale,
+        cfg.recoverThresholdPct,
+        cfg.dropThresholdPct,
+        cfg.maxDropStep,
+        cfg.recoverStep,
+        cfg.severeThresholdPct,
+        cfg.severeMaxDropStep,
+        cfg.dropConfirmFrames,
+        cfg.dropCooldownFrames,
+        cfg.recoverCooldownFrames,
+        cfg.showHudPill ? 1 : 0);
+}
+
+} // namespace
+
 void FinalizeConfigBounds(Config& cfg) noexcept {
+    cfg.targetFps             = (!std::isfinite(cfg.targetFps) || cfg.targetFps <= 0.0f)
+                                    ? 0.0f
+                                    : ClampF(cfg.targetFps, 30.0f, 240.0f);
+    cfg.minScale              = ClampF(cfg.minScale, 0.50f, 1.00f);
+    cfg.minScaleResolution    = ClampF(cfg.minScaleResolution, 0.50f, 1.00f);
+    cfg.maxScale              = ClampF(cfg.maxScale, 0.50f, 1.00f);
+    cfg.fixedScale            = ClampF(cfg.fixedScale, 0.50f, 1.00f);
+    cfg.dropThresholdPct      = ClampF(cfg.dropThresholdPct, 70.0f, 99.0f);
+    cfg.recoverThresholdPct   = ClampF(cfg.recoverThresholdPct, 50.0f, 95.0f);
+    cfg.maxDropStep           = ClampF(cfg.maxDropStep, 0.02f, 0.25f);
+    cfg.recoverStep           = ClampF(cfg.recoverStep, 0.01f, 0.10f);
+    cfg.severeThresholdPct    = ClampF(cfg.severeThresholdPct, 100.0f, 200.0f);
+    cfg.severeMaxDropStep     = ClampF(cfg.severeMaxDropStep, 0.04f, 0.35f);
+    cfg.dropConfirmFrames     = ClampU32(static_cast<int>(cfg.dropConfirmFrames), 1U, 15U);
+    cfg.dropCooldownFrames    = ClampU32(static_cast<int>(cfg.dropCooldownFrames), 2U, 30U);
+    cfg.recoverCooldownFrames = ClampU32(static_cast<int>(cfg.recoverCooldownFrames), 4U, 180U);
+    cfg.telemetryLogSec       = ClampU32(static_cast<int>(cfg.telemetryLogSec), 0U, 300U);
+
     if (cfg.maxScale < cfg.minScale) {
         cfg.maxScale = cfg.minScale;
     }
@@ -219,30 +264,6 @@ void FinalizeConfigBounds(Config& cfg) noexcept {
         cfg.severeMaxDropStep = cfg.maxDropStep;
     }
 }
-
-void LogConfigSummary(const char* verb, const Config& cfg) {
-    Log("config: %s (enabled=%d mode=%s targetFps=%.0f scale=[%.2f..%.2f] minRes=%.2f fixed=%.2f "
-        "thr=[%.0f%%..%.0f%%] step=[%.2f/+%.2f] sev=%.0f%%/%.2f win=[%u/%u/%u])",
-        verb,
-        cfg.enabled ? 1 : 0,
-        DynResModeName(cfg.mode),
-        cfg.targetFps,
-        cfg.minScale,
-        cfg.maxScale,
-        cfg.minScaleResolution,
-        cfg.fixedScale,
-        cfg.recoverThresholdPct,
-        cfg.dropThresholdPct,
-        cfg.maxDropStep,
-        cfg.recoverStep,
-        cfg.severeThresholdPct,
-        cfg.severeMaxDropStep,
-        cfg.dropConfirmFrames,
-        cfg.dropCooldownFrames,
-        cfg.recoverCooldownFrames);
-}
-
-} // namespace
 
 const char* DynResModeName(DynResMode m) noexcept {
     switch (m) {
@@ -290,6 +311,10 @@ int ParseVirtualKey(const std::string& raw, int fallback) {
 }
 
 const char* VirtualKeyShortLabel(int vk, char outBuf[16]) noexcept {
+    if (vk <= 0) {
+        std::snprintf(outBuf, 16, "NONE");
+        return outBuf;
+    }
     if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
         outBuf[0] = static_cast<char>(vk);
         outBuf[1] = '\0';
@@ -299,8 +324,100 @@ const char* VirtualKeyShortLabel(int vk, char outBuf[16]) noexcept {
         std::snprintf(outBuf, 16, "F%d", (vk - VK_F1) + 1);
         return outBuf;
     }
+    switch (vk) {
+        case VK_INSERT: std::snprintf(outBuf, 16, "INSERT"); return outBuf;
+        case VK_DELETE: std::snprintf(outBuf, 16, "DELETE"); return outBuf;
+        case VK_HOME:   std::snprintf(outBuf, 16, "HOME");   return outBuf;
+        case VK_END:    std::snprintf(outBuf, 16, "END");    return outBuf;
+        case VK_PRIOR:  std::snprintf(outBuf, 16, "PGUP");   return outBuf;
+        case VK_NEXT:   std::snprintf(outBuf, 16, "PGDN");   return outBuf;
+        case VK_PAUSE:  std::snprintf(outBuf, 16, "PAUSE");  return outBuf;
+        default: break;
+    }
     std::snprintf(outBuf, 16, "0X%02X", vk & 0xFF);
     return outBuf;
+}
+
+std::string FormatConfigContent(const Config& inCfg) {
+    Config cfg = inCfg;
+    FinalizeConfigBounds(cfg);
+    char kToggle[16]{};
+    char kCycle[16]{};
+    char kReload[16]{};
+    VirtualKeyShortLabel(cfg.vkTogglePlugin, kToggle);
+    VirtualKeyShortLabel(cfg.vkCycleMode, kCycle);
+    VirtualKeyShortLabel(cfg.vkReloadIni, kReload);
+
+    char buf[4096]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "; ============================================================================\n"
+        ";  MHW:I 15.23 GPU-Driven Dynamic Resolution (mhw_dynres.ini)\n"
+        ";  Place alongside mhw_dynres.dll in: <MHW Root>\\nativePC\\plugins\\\n"
+        ";  Changes saved here auto-reload in-game within ~0.5 seconds!\n"
+        "; ============================================================================\n"
+        "\n"
+        "; Master switch (1 = active, 0 = vanilla passthrough)\n"
+        "Enabled=%d\n"
+        "\n"
+        "; Operating mode: menu | dynamic | fixed_85 | fixed_75 | fixed\n"
+        "Mode=%s\n"
+        "\n"
+        "; Target FPS budget (0 = auto-match in-game Frame Rate cap 30..240)\n"
+        "TargetFps=%.0f\n"
+        "\n"
+        "; Scale bounds (engine requires >= 0.50, 16-pixel width aligned)\n"
+        "MinScale=%.2f\n"
+        "MinScaleResolution=%.2f\n"
+        "MaxScale=%.2f\n"
+        "FixedScale=%.2f\n"
+        "\n"
+        "; Hysteresis thresholds (%% of frame budget)\n"
+        "DropThresholdPct=%.0f\n"
+        "RecoverThresholdPct=%.0f\n"
+        "\n"
+        "; Smooth step & settling cooldowns\n"
+        "MaxDropStep=%.2f\n"
+        "RecoverStep=%.2f\n"
+        "SevereThresholdPct=%.0f\n"
+        "SevereMaxDropStep=%.2f\n"
+        "DropConfirmFrames=%u\n"
+        "DropCooldownFrames=%u\n"
+        "RecoverCooldownFrames=%u\n"
+        "\n"
+        "; Hotkeys (when mhw_overlay.dll is loaded, F10 opens the unified Overlay instead of cycling mode)\n"
+        "KeyToggle=%s\n"
+        "KeyCycleMode=%s\n"
+        "KeyReload=%s\n"
+        "\n"
+        "; Telemetry log interval in mhw_dynres.log (seconds; 0 = manual F11 only)\n"
+        "TelemetryLogSec=%u\n"
+        "\n"
+        "; Unified overlay compact corner HUD pill (0 = hidden by default, 1 = visible)\n"
+        "ShowHudPill=%d\n",
+        cfg.enabled ? 1 : 0,
+        DynResModeName(cfg.mode),
+        cfg.targetFps,
+        cfg.minScale,
+        cfg.minScaleResolution,
+        cfg.maxScale,
+        cfg.fixedScale,
+        cfg.dropThresholdPct,
+        cfg.recoverThresholdPct,
+        cfg.maxDropStep,
+        cfg.recoverStep,
+        cfg.severeThresholdPct,
+        cfg.severeMaxDropStep,
+        cfg.dropConfirmFrames,
+        cfg.dropCooldownFrames,
+        cfg.recoverCooldownFrames,
+        kToggle,
+        kCycle,
+        kReload,
+        cfg.telemetryLogSec,
+        cfg.showHudPill ? 1 : 0);
+    if (n <= 0) return {};
+    return std::string(buf, static_cast<std::size_t>(n < static_cast<int>(sizeof(buf)) ? n : static_cast<int>(sizeof(buf) - 1)));
 }
 
 Config ParseConfigContent(const std::string& content) {
@@ -407,6 +524,29 @@ Config LoadConfig() {
     Config cfg = ParseConfigContent(content);
     LogConfigSummary("loaded mhw_dynres.ini", cfg);
     return cfg;
+}
+
+bool SaveConfig(const Config& cfg) {
+    const std::wstring iniPathW = DllDirectoryW() + L"\\mhw_dynres.ini";
+    const std::string content = FormatConfigContent(cfg);
+    if (content.empty()) return false;
+
+    std::lock_guard<std::mutex> lk(g_cfgMx);
+    FILE* f = _wfsopen(iniPathW.c_str(), L"wb", _SH_DENYNO);
+    if (!f) {
+        Log("config: ERROR failed to open mhw_dynres.ini for writing");
+        return false;
+    }
+    const std::size_t written = std::fwrite(content.data(), 1, content.size(), f);
+    const bool ok = (written == content.size()) && (std::fflush(f) == 0);
+    std::fclose(f);
+    if (!ok) {
+        Log("config: ERROR failed to write mhw_dynres.ini");
+        return false;
+    }
+    g_lastIniStamp = QueryIniStamp(iniPathW);
+    LogConfigSummary("saved mhw_dynres.ini", cfg);
+    return true;
 }
 
 bool HotReloadConfigIfChanged(Config& ioCfg) {

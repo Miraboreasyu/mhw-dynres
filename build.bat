@@ -20,8 +20,8 @@ set "VSDIR="
 if exist "%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" (
     for /f "usebackq tokens=*" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
 )
-if "!VSDIR!"=="" if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    set "VSDIR=C:\Program Files\Microsoft Visual Studio\2022\Community"
+if "!VSDIR!"=="" if exist "!ProgramFiles!\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
+    set "VSDIR=!ProgramFiles!\Microsoft Visual Studio\2022\Community"
 )
 if "!VSDIR!"=="" if not exist "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" (
     echo ERROR: Visual Studio x64 toolchain not found.
@@ -38,6 +38,7 @@ call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 :have_cl
 set "ROOTDIR=%~dp0"
 set "SRCDIR=%ROOTDIR%src"
+set "INCDIR=%ROOTDIR%include"
 set "OUTDIR=%ROOTDIR%build"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
@@ -47,13 +48,14 @@ echo Output: %OUTDIR%
 echo.
 
 cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
-    /W4 /WX- /EHsc /MT ^
+    /W4 /WX /EHsc /MT ^
     /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "NOMINMAX" ^
     /utf-8 ^
-    /I "%SRCDIR%" ^
+    /I "%SRCDIR%" /I "%INCDIR%" ^
     "%SRCDIR%\dllmain.cpp" ^
     "%SRCDIR%\dynres_hook.cpp" ^
     "%SRCDIR%\dynres_config.cpp" ^
+    "%SRCDIR%\dynres_overlay.cpp" ^
     /Fe:"%OUTDIR%\mhw_dynres.dll" ^
     /Fo:"%OUTDIR%\\" ^
     /LD ^
@@ -76,7 +78,7 @@ if "%DO_DEPLOY%"=="1" (
         echo ERROR: MonsterHunterWorld.exe is currently running! Close the game before deploying.
         exit /b 1
     )
-    if "!MHW_GAME_DIR!"=="" set "MHW_GAME_DIR=C:\Program Files (x86)\Steam\steamapps\common\Monster Hunter World"
+    if "!MHW_GAME_DIR!"=="" set "MHW_GAME_DIR=!ProgramFiles(x86)!\Steam\steamapps\common\Monster Hunter World"
     set "PLUGDIR=!MHW_GAME_DIR!\nativePC\plugins"
     if not exist "!PLUGDIR!" mkdir "!PLUGDIR!"
     copy /Y "%OUTDIR%\mhw_dynres.dll" "!PLUGDIR!\mhw_dynres.dll" >nul

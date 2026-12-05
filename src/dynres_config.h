@@ -33,13 +33,16 @@ struct Config {
     std::uint32_t dropCooldownFrames    = 6U;     // Settle window matching MHW 6-slot GPU query ring
     std::uint32_t recoverCooldownFrames = 24U;    // Stable under-budget frames before step up
     int           vkTogglePlugin        = 0x78;   // VK_F9
-    int           vkCycleMode           = 0x79;   // VK_F10
+    int           vkCycleMode           = 0x79;   // VK_F10 (suppressed when mhw_overlay is active)
     int           vkReloadIni           = 0x7A;   // VK_F11
     std::uint32_t telemetryLogSec       = 10U;    // Periodic log interval (0 = manual F11 only)
+    bool          showHudPill           = false;  // Compact corner HUD pill in mhw_overlay (opt-in; default OFF)
 };
 
 const char* DynResModeName(DynResMode m) noexcept;
+void   FinalizeConfigBounds(Config& cfg) noexcept;
 Config ParseConfigContent(const std::string& content);
+std::string FormatConfigContent(const Config& cfg);
 int    ParseVirtualKey(const std::string& raw, int fallback);
 const char* VirtualKeyShortLabel(int vk, char outBuf[16]) noexcept;
 
@@ -49,6 +52,7 @@ void CloseLog();
 void Log(const char* fmt, ...);
 std::string DllDirectory();
 Config LoadConfig();
+bool SaveConfig(const Config& cfg);
 bool HotReloadConfigIfChanged(Config& ioCfg);
 
 } // namespace dynres

@@ -418,6 +418,7 @@ public:
         return snap;
     }
 
+    const DynResTelemetry& PeekTelemetry() const noexcept { return tele_; }
     float CurrentScale() const noexcept { return currentScale_; }
 
 private:
