@@ -170,7 +170,12 @@ void DrawDynResTabImpl(const MhwOverlayTabCtx* ctx) {
         ui->TableNextColumn();
         char valBuf[128]{};
         if (stats.vpW > 0U && stats.vpH > 0U) {
-            if (stats.scaledW != stats.vpW || stats.scaledH != stats.vpH) {
+            if (stats.casActive) {
+                std::snprintf(valBuf, sizeof(valBuf), "%.1f%% (CAS)  %ux%u / %ux%u",
+                              stats.currentScale * 100.0f,
+                              stats.scaledW, stats.scaledH,
+                              stats.vpW, stats.vpH);
+            } else if (stats.scaledW != stats.vpW || stats.scaledH != stats.vpH) {
                 std::snprintf(valBuf, sizeof(valBuf), "%.1f%%  %ux%u / %ux%u",
                               stats.currentScale * 100.0f,
                               stats.scaledW, stats.scaledH,
@@ -287,6 +292,9 @@ void DrawDynResTabImpl(const MhwOverlayTabCtx* ctx) {
         char menuHint[96]{};
         std::snprintf(menuHint, sizeof(menuHint), "In-Game Quality: %s", MenuQualityShortName(stats.menuState));
         ui->TextDisabled(menuHint);
+        if (stats.casActive && stats.menuState == GameMenuDynResState::Off) {
+            ui->TextDisabled("CAS locks menu to High; use Dynamic mode to scale");
+        }
     }
 
     // Target FPS: 0 = Auto (Game Cap), 30..240 = Explicit

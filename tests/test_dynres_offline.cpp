@@ -798,6 +798,107 @@ void TestDynResController() {
         EXPECT_TRUE(f75ToMenuVar2.waitingForFpsCap);
         EXPECT_TRUE(!f75ToMenuVar2.shouldApply);
     }
+
+    // 10. FidelityFX CAS / DLSS UpscaleOut double-crop guard & actual render dimension math
+    {
+        static_assert(dynres::addr::kRvaCDrawDrawScene == 0x023C3790U, "cDraw::drawScene RVA");
+        static_assert(dynres::addr::kPatchLenCDrawDrawScene == 5U, "cDraw::drawScene 5B prologue");
+        static_assert(dynres::addr::kOffRenderUseCas == 0x00BCU, "sMhRender+0xBC is mUseCAS");
+        static_assert(dynres::addr::kOffSceneUpscaleOut == 0x06A0U, "cScene+0x6A0 is mpUpscaleOut");
+        static_assert(dynres::addr::kOffSceneHasUpscaleOut == 0x06A8U, "cScene+0x6A8 is mHasUpscaleOut");
+        static_assert(dynres::addr::kOffSceneContentScale == 0x06B0U, "cScene+0x6B0 is mContentScale");
+        static_assert(dynres::addr::kOffSceneContentScaleActual == 0x06B8U, "cScene+0x6B8 is mContentScaleActual");
+        ++g_pass;
+
+        // Baseline: FidelityFX CAS ON (mUseCAS=1, base=0.80f), dynamic scale S=0.75f -> MUST normalize +0x6B0
+        dynres::UpscaleCopyState casOnScaled{};
+        casOnScaled.hasPostTarget          = true;
+        casOnScaled.temporalUpsampleActive = false;
+        casOnScaled.sceneHasUpscaleOut     = true;
+        casOnScaled.useCas                 = true;
+        casOnScaled.renderBaseScale        = 0.8000000119f;
+        casOnScaled.sceneContentScale      = 0.75f;
+        EXPECT_TRUE(dynres::ShouldNormalizeSceneScaleForUpscaleOut(casOnScaled));
+
+        // FidelityFX CAS ON at native S=1.00f -> already 1.0f, zero writes needed
+        dynres::UpscaleCopyState casOnNative = casOnScaled;
+        casOnNative.sceneContentScale = 1.0f;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(casOnNative));
+
+        // FidelityFX CAS OFF & DLSS OFF at S=0.75f -> MUST NOT normalize (System_Copy needs S=0.75 sub-rect!)
+        dynres::UpscaleCopyState casOffScaled = casOnScaled;
+        casOffScaled.useCas             = false;
+        casOffScaled.sceneHasUpscaleOut = false;
+        casOffScaled.renderBaseScale    = 1.0f;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(casOffScaled));
+
+        // CAS byte set, but scene has no UpscaleOut (e.g. secondary Water_Reflection cScene) -> MUST NOT touch
+        dynres::UpscaleCopyState reflectionScene = casOnScaled;
+        reflectionScene.sceneHasUpscaleOut = false;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(reflectionScene));
+
+        // CSTemporalUpsample (bit 23) active -> bypasses 0x1423C7691..0x1423C782E, MUST NOT touch +0x6B0
+        dynres::UpscaleCopyState temporalUpsample = casOnScaled;
+        temporalUpsample.temporalUpsampleActive = true;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(temporalUpsample));
+
+        // Missing RTPostTarget (+0x420 == nullptr) -> drawScene skips pass 0x10, MUST NOT touch +0x6B0
+        dynres::UpscaleCopyState noPost = casOnScaled;
+        noPost.hasPostTarget = false;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(noPost));
+
+        // DLSS active with baseScale=0.667f & S=0.85f -> outputs to UpscaleOut, MUST normalize +0x6B0
+        dynres::UpscaleCopyState dlssScaled{};
+        dlssScaled.hasPostTarget      = true;
+        dlssScaled.sceneHasUpscaleOut = true;
+        dlssScaled.dlssOuterActive    = true;
+        dlssScaled.dlssHandleValid    = true;
+        dlssScaled.renderBaseScale    = 0.6666667f;
+        dlssScaled.sceneContentScale  = 0.85f;
+        EXPECT_TRUE(dynres::ShouldNormalizeSceneScaleForUpscaleOut(dlssScaled));
+
+        // DLSS outer guard active, but baseScale==1.0f or handle null -> jumps to 0x1423C7831 without UpscaleOut
+        dynres::UpscaleCopyState dlssBypassed = dlssScaled;
+        dlssBypassed.useCas          = true; // even if CAS bit were lingering, 0x1423C76D8 skips 0x1423C7816!
+        dlssBypassed.renderBaseScale = 1.0f;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(dlssBypassed));
+
+        dlssBypassed.renderBaseScale = 0.6666667f;
+        dlssBypassed.dlssHandleValid = false;
+        EXPECT_TRUE(!dynres::ShouldNormalizeSceneScaleForUpscaleOut(dlssBypassed));
+
+        // Verify controller floor with CAS baseScale=0.80f clamps ContentScale >= 0.625f (0.625 * 0.80 = 0.50f)
+        dynres::Config casCtrlCfg{};
+        casCtrlCfg.mode       = dynres::DynResMode::FixedCustom;
+        casCtrlCfg.minScale   = 0.50f;
+        casCtrlCfg.fixedScale = 0.50f;
+        dynres::DynResController casCtrl;
+        casCtrl.Reset();
+        const auto casStep = casCtrl.Update(
+            { 16.0f, false, 60.0f, 0.8000000119f, 6U, false, dynres::GameMenuDynResState::Off },
+            casCtrlCfg);
+        EXPECT_TRUE(casStep.controllerActive);
+        EXPECT_NEAR(casStep.desiredScale, 0.625f, 0.001);
+        EXPECT_NEAR(dynres::QuantizeScale16px(casStep.desiredScale, 1920U, 0.8000000119f), 0.625f, 0.001);
+
+        // Verify ComputeScaledRenderDimensions with base=1.00f vs CAS base=0.80f
+        std::uint32_t sw = 0U, sh = 0U;
+        dynres::ComputeScaledRenderDimensions(3840U, 2160U, 0.85f, 1.0f, sw, sh);
+        EXPECT_EQ(sw, 3264U);
+        EXPECT_EQ(sh, 1836U);
+
+        dynres::ComputeScaledRenderDimensions(1920U, 1080U, 1.00f, 0.8000000119f, sw, sh);
+        EXPECT_EQ(sw, 1536U);
+        EXPECT_EQ(sh, 864U);
+
+        dynres::ComputeScaledRenderDimensions(1920U, 1080U, 0.75f, 0.8000000119f, sw, sh);
+        EXPECT_EQ(sw, 1152U);
+        EXPECT_EQ(sh, 648U);
+
+        dynres::ComputeScaledRenderDimensions(1920U, 1080U, 0.625f, 0.8000000119f, sw, sh);
+        EXPECT_EQ(sw, 960U);
+        EXPECT_EQ(sh, 540U);
+    }
 }
 
 int g_chainedCalls = 0;
@@ -807,9 +908,11 @@ int __fastcall Target6ArgOriginal(int x) {
 }
 
 using HookStubFn = int(__fastcall*)(int);
+using Hook5ArgFn = int(__fastcall*)(int, int, int, int, std::uint8_t);
 HookStubFn g_origA = nullptr;
 HookStubFn g_origB = nullptr;
 HookStubFn g_prevB = nullptr;
+Hook5ArgFn g_origC = nullptr;
 
 int __fastcall DetourA(int x) {
     return g_origA ? g_origA(x + 3) : x;
@@ -823,6 +926,10 @@ int __fastcall DetourB(int x) {
 int __fastcall PreinstalledHookB(int x) {
     g_chainedCalls += 100;
     return g_prevB ? g_prevB(x + 1) : (x + 1);
+}
+
+int __fastcall DetourC5Arg(int a, int b, int c, int d, std::uint8_t e) {
+    return g_origC ? g_origC(a + 1, b + 2, c + 3, d + 4, static_cast<std::uint8_t>(e + 5U)) : 0;
 }
 
 void TestAtomicHook6AndChaining() {
@@ -872,6 +979,29 @@ void TestAtomicHook6AndChaining() {
         reinterpret_cast<void**>(&g_origB),
         orig6A));
 
+    // Stub C at +0x300 (16B aligned): exact 5-byte prologue of cDraw::drawScene @ 0x1423C3790
+    // (`44 89 44 24 18` = `mov [rsp+0x18], r8d`), verifying 5-arg stack forwarding (`[rsp+0x28]`).
+    std::uint8_t* siteC = stubMem + 0x300;
+    const std::uint8_t orig5C[5] = { 0x44, 0x89, 0x44, 0x24, 0x18 };
+    const std::uint8_t bodyC[] = {
+        0x8B, 0x44, 0x24, 0x18,       // mov eax, [rsp+0x18] (stored r8d)
+        0x03, 0xC1,                   // add eax, ecx
+        0x03, 0xC2,                   // add eax, edx
+        0x41, 0x03, 0xC1,             // add eax, r9d
+        0x0F, 0xB6, 0x4C, 0x24, 0x28, // movzx ecx, byte ptr [rsp+0x28] (5th arg)
+        0x03, 0xC1,                   // add eax, ecx
+        0xC3                          // ret
+    };
+    std::memcpy(siteC, orig5C, sizeof(orig5C));
+    std::memcpy(siteC + sizeof(orig5C), bodyC, sizeof(bodyC));
+
+    EXPECT_TRUE(dynres::hook::PrepareDetour(
+        reinterpret_cast<std::uintptr_t>(siteC),
+        5U,
+        reinterpret_cast<void*>(&DetourC5Arg),
+        reinterpret_cast<void**>(&g_origC),
+        orig5C));
+
     EXPECT_TRUE(dynres::hook::FinalizeAndInstallAll());
 
     // Verify 6th byte at siteA was NOP-padded cleanly & DetourA(5) -> origA(8) = 15
@@ -885,8 +1015,14 @@ void TestAtomicHook6AndChaining() {
     EXPECT_EQ(callB(5), 21);
     EXPECT_EQ(g_chainedCalls, 101);
 
+    // Verify 5-byte drawScene prologue hook & 5-arg stack preservation:
+    // DetourC5Arg(10, 20, 30, 40, 50) -> origC(11, 22, 33, 44, 55) = 165
+    const auto callC = reinterpret_cast<Hook5ArgFn>(siteC);
+    EXPECT_EQ(callC(10, 20, 30, 40, 50U), 165);
+
     dynres::hook::RemoveAllHooks();
     EXPECT_TRUE(std::memcmp(siteA, orig6A, 6) == 0);
+    EXPECT_TRUE(std::memcmp(siteC, orig5C, 5) == 0);
     ::VirtualFree(stubMem, 0, MEM_RELEASE);
 }
 

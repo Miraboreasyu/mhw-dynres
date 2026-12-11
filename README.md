@@ -2,7 +2,7 @@
 
 > [English README](README_EN.md)
 
-面向 **Monster Hunter: World — Iceborne（Steam 15.23，Build `15539686`）** 的 **GPU 硬件时间戳驱动动态分辨率插件**（Stracker's Loader 原生插件，**仅 1 个 Hook**，支持 **DX12 + DX11**、**SDR + HDR** 与 **0-ULP TAS 确定性**）。
+面向 **Monster Hunter: World — Iceborne（Steam 15.23，Build `15539686`）** 的 **GPU 硬件时间戳驱动动态分辨率插件**（Stracker's Loader 原生插件，**极简 2-Hook 架构**，完整支持 **DX12 + DX11**、**SDR + HDR**、**FidelityFX CAS / DLSS 联动缩放** 与 **0-ULP TAS 确定性**）。
 
 ---
 
@@ -29,7 +29,7 @@
 - 遇到黑龙近身喷火把单帧 GPU 耗时猛拉到 **`18.89 ms`** 时，尖峰通道 1 帧介入直降到 `0.820`，整段依然稳在 **`89.6 FPS（11.16 ms）`**；
 - 绝大多数常态交战时间画面仍保持 **`92% ~ 100%`（`3520x1980 ~ 3840x2160`）**，高负载过去后自动平滑恢复至精确 `3840x2160`，UI/HUD 全程保持原生 4K 清晰度。
 
-> 小提示：在 **DX12** 下可获得 ~3 帧低延迟回读；**DX11** 因 `ID3D11DeviceContext::GetData` 线程模型限制，插件为保持极简 1-Hook 架构安全回退到原版 `+0x1F518`（6 帧前 GPU 时间戳），依然支持自动帧率上限、重度尖峰快降与菜单接管。
+> 小提示：在 **DX12** 下可获得 ~3 帧低延迟回读；**DX11** 因 `ID3D11DeviceContext::GetData` 线程模型限制，插件不触碰任何 D3D API，安全回退到原版 `+0x1F518`（6 帧前 GPU 时间戳），依然支持自动帧率上限、重度尖峰快降与菜单接管。
 
 ---
 
@@ -57,7 +57,8 @@
 
 2. **高画质 + FidelityFX CAS 联动（`Mode=dynamic`）**
    如果你想在 **影像品质 = 高**（以便开启游戏自带 **`FidelityFX CAS`** 锐化抵消降分辨率微糊）下使用动态分辨率：
-   - 游戏内按 **`F10`** 切到 `dynamic`（或在 `mhw_dynres.ini` 中设置 `Mode=dynamic`），即可在任意静态画质档位上运行 GPU 动态分辨率。
+   - 游戏内按 **`F10`**（若同时安装了 `mhw_overlay.dll` 则在 `DynRes` 面板中）切到 `dynamic`，或在 `mhw_dynres.ini` 中设置 `Mode=dynamic`，即可在任意静态画质档位上运行 GPU 动态分辨率。
+   - **v1.1.1 引擎 Bug 修复**：原版 MHW 在开启 `FidelityFX CAS`（`0.80x` 基础渲染倍率）或 `DLSS` 时强制锁死 `ContentScale = 1.00`，导致 `cDraw::drawScene` 在 `CSCASFilter` / `DLSS` 已经输出全分辨率 `UpscaleOut` 纹理后，仍按 `cScene + 0x6B0 != 1.0f` 走 `System_Copy` 二次裁切 `[0..S, 0..S]`（引发画面放大偏移出屏幕）。v1.1.1 已通过 `cDraw::drawScene` 钩子无损修复该二次裁切问题，使 `CSCASFilter` 单趟直接从动态子视口（`0.50x ~ 0.80x`）锐化上采样至原生全屏并通过 1:1 `CopyTextureRegion` 输出。
 
 ### 可选：`mhw-overlay` 统一叠加层集成（v1.1.0+）
 
@@ -109,7 +110,7 @@
 
 ## 技术架构与安全性
 
-- **单 Hook 设计**：仅 Hook **`sMhRender::updateDynamicResolution`（`RVA 0x0229ED30`）**，通过原子 64 位 CAS 写入 8 字节对齐序言，并在初始化完成后将 4 KB Trampoline 页密封为 `PAGE_EXECUTE_READ`（无常驻 RWX 内存）。
+- **极简双 Hook 设计**：仅 Hook **`sMhRender::updateDynamicResolution`（`RVA 0x0229ED30`）** 与 **`cDraw::drawScene`（`RVA 0x023C3790`，修复开启 FidelityFX CAS / DLSS 时的 `UpscaleOut` 二次裁切视口出屏 Bug）**，通过原子 64 位 CAS 写入对齐序言，并在初始化完成后将单个 4 KB Trampoline 页密封为 `PAGE_EXECUTE_READ`（无常驻 RWX 内存）。
 - **兼容其他 Mod**：内置 canonical `E9` / `FF 25` detour 链式挂载（chaining），可与其他挂同一位置的 Mod 共存。
 - **零额外渲染开销**：直接调用引擎自带的 `sMhRender::setContentScale`（`RVA 0x0229BD70`），不额外分配 Render Target，不修改阴影、粒子、SSR 或游戏确定性（0-ULP TAS 安全）。
 - **零外部依赖**：`mhw_dynres.dll` 仅导入 `KERNEL32.dll` 与 `USER32.dll`。

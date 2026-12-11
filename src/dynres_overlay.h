@@ -24,6 +24,8 @@ struct LiveStats {
     bool                waitingForFpsCap   = false;
     bool                usedFreshD3D12     = false;
     bool                hasValidGpu        = false;
+    bool                casActive          = false;
+    float               baseScale          = 1.0f;
     float               currentScale       = 1.0f;
     float               desiredScale       = 1.0f;
     float               sessionMinScale    = 1.0f;

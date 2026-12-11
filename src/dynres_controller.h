@@ -45,6 +45,69 @@ inline float QuantizeScale16px(float         desiredScale,
     return static_cast<float>(alignedPx) / static_cast<float>(viewportWidth);
 }
 
+inline void ComputeScaledRenderDimensions(std::uint32_t  viewportWidth,
+                                          std::uint32_t  viewportHeight,
+                                          float          contentScale,
+                                          float          baseImageScale,
+                                          std::uint32_t& outScaledW,
+                                          std::uint32_t& outScaledH) noexcept {
+    if (viewportWidth == 0U || viewportHeight == 0U) {
+        outScaledW = viewportWidth;
+        outScaledH = viewportHeight;
+        return;
+    }
+    const float safeContent = (std::isfinite(contentScale) && contentScale >= 0.45f && contentScale <= 1.0f)
+        ? contentScale
+        : 1.0f;
+    const float safeBase = (std::isfinite(baseImageScale) && baseImageScale >= 0.5f && baseImageScale <= 2.0f)
+        ? baseImageScale
+        : 1.0f;
+    if (std::fabs(safeBase - 1.0f) <= 1e-4f) {
+        outScaledW = (viewportWidth >= 16U)
+            ? (static_cast<std::uint32_t>(static_cast<float>(viewportWidth) * safeContent + 0.5f) & ~15U)
+            : viewportWidth;
+        outScaledH = static_cast<std::uint32_t>(static_cast<float>(viewportHeight) * safeContent + 0.5f);
+        return;
+    }
+    // Matches `cScene::setContentScale @ 0x14255D700` + `cDraw::drawScene @ 0x1423C38A8..FA` (`cvttss2si`).
+    const float actualScale = ClampFloat(safeContent * safeBase, 0.50f, 1.00f);
+    outScaledW = static_cast<std::uint32_t>(static_cast<float>(viewportWidth) * actualScale);
+    outScaledH = static_cast<std::uint32_t>(static_cast<float>(viewportHeight) * actualScale);
+}
+
+struct UpscaleCopyState {
+    bool  hasPostTarget          = false; // cScene + 0x420 != nullptr
+    bool  temporalUpsampleActive = false; // (cScene->0x58 & 0x800000) != 0
+    bool  sceneHasUpscaleOut     = false; // cScene->0x6A8 != 0 && cScene->0x6A0 != nullptr
+    bool  useCas                 = false; // sMhRender->0xBC != 0
+    bool  dlssOuterActive        = false; // sMhRender->0xA6 != 0 && (sMhRender->0xB4 & 2) != 0 && d3d->0x42718 != 0
+    bool  dlssHandleValid        = false; // d3d->0x42700 != nullptr
+    float renderBaseScale        = 1.0f;  // sMhRender->0x204
+    float sceneContentScale      = 1.0f;  // cScene->0x6B0
+};
+
+// Exact iff predicate for `cDraw::drawScene @ 0x1423C69E4..0x1423C782E` producing full-resolution
+// `UpscaleOut` (`*(cScene + 0x6A0)`) via FidelityFX CAS (`0x1423C2620`) or DLSS (`0x1423C780C`)
+// while `cScene->mContentScale (+0x6B0) != 1.0f`.
+// Without normalizing `[cScene + 0x6B0]` to `1.0f` during `cDraw::drawScene` (leaving `[cScene + 0x6B8]`
+// untouched so 3D/post passes and CAS/DLSS still render & upscale from the exact dynamic sub-rect),
+// `0x1423C7946` & `0x1423C7A49` fall through to `System_Copy` with `UV = [0..S, 0..S]`, cropping the
+// already-upscaled `UpscaleOut` a second time and pushing the rendered scene offscreen.
+inline bool ShouldNormalizeSceneScaleForUpscaleOut(const UpscaleCopyState& st) noexcept {
+    if (!st.hasPostTarget || st.temporalUpsampleActive || !st.sceneHasUpscaleOut) {
+        return false;
+    }
+    if (!std::isfinite(st.sceneContentScale) || st.sceneContentScale == 1.0f) {
+        return false;
+    }
+    if (st.dlssOuterActive) {
+        // When dlssOuterActive holds, 0x1423C76C9..0x1423C76F1 either runs DLSS into UpscaleOut
+        // or jumps directly to 0x1423C7831 (skipping CAS at 0x1423C7816).
+        return st.dlssHandleValid && std::isfinite(st.renderBaseScale) && (st.renderBaseScale != 1.0f);
+    }
+    return st.useCas;
+}
+
 struct FreshTimestampSlot {
     std::uint64_t beginTs = 0ULL;
     std::uint64_t endTs   = 0ULL;

@@ -2,8 +2,9 @@
 //  MHW:I 15.23 Standalone GPU-Driven Dynamic Resolution (`mhw_dynres.dll`)
 //  Stracker's Loader Plugin: nativePC\plugins\mhw_dynres.dll + mhw_dynres.ini
 //
-//  Single-hook implementation driving `sMhRender::setContentScale` (`+0x1F0`)
-//  from hardware GPU timestamps (`cD3DRender+0x1670` DX12 ring / `+0x1F518`).
+//  Two-hook implementation driving `sMhRender::setContentScale` (`+0x1F0`)
+//  from hardware GPU timestamps (`cD3DRender+0x1670` DX12 ring / `+0x1F518`),
+//  plus `cDraw::drawScene` (`+0x6B0` post-upscale copy fix for FidelityFX CAS & DLSS).
 //  Zero changes to shadows, VFX, SSR, RT allocation, or gameplay/TAS determinism.
 //
 //  Hotkeys (when MHW window is focused and chat/text input is closed):
@@ -29,10 +30,16 @@ namespace {
 
 using UpdateDynResFn    = void(__fastcall*)(std::uintptr_t sMhRender);
 using SetContentScaleFn = void(__fastcall*)(std::uintptr_t sMhRender, float scale);
+using DrawSceneFn       = void(__fastcall*)(std::uintptr_t cDraw,
+                                            std::uintptr_t cScene,
+                                            std::uint32_t  passFlags,
+                                            const char*    passName,
+                                            std::uint8_t   arg5);
 
 std::uintptr_t           g_exeBase          = 0;
 std::uintptr_t           g_exeEnd           = 0;
 UpdateDynResFn           g_origUpdateDynRes = nullptr;
+DrawSceneFn              g_origDrawScene    = nullptr;
 SetContentScaleFn        g_setContentScale  = nullptr;
 
 std::mutex                  g_stateMx;
@@ -196,6 +203,7 @@ struct RenderSnapshot {
     bool                        queryInvalid    = true;
     bool                        rawQueryInvalid = false;
     bool                        usedFreshD3D12  = false;
+    bool                        casActive       = false;
     float                       gpuMs           = 0.0f;
     float                       baseScale       = 1.0f;
     float                       curApplied      = 1.0f;
@@ -318,6 +326,8 @@ RenderSnapshot ReadRenderStateSEH(std::uintptr_t sMhRender) noexcept {
             sMhRender + dynres::addr::kOffRenderGpuTimeSec);
         s.rawQueryInvalid = (inv != 0U);
         s.queryInvalid    = s.rawQueryInvalid;
+        s.casActive       = (*reinterpret_cast<const std::uint8_t*>(
+                                 sMhRender + dynres::addr::kOffRenderUseCas) != 0U);
         s.gpuMs           = gpuSec * 1000.0f;
         s.baseScale       = *reinterpret_cast<const float*>(
             sMhRender + dynres::addr::kOffRenderBaseImageScale);
@@ -376,6 +386,8 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
                        std::uint32_t                  vpW,
                        std::uint32_t                  vpH,
                        float                          curApplied,
+                       float                          baseScale,
+                       bool                           casActive,
                        std::uint64_t                  nowMs,
                        std::uint64_t                  frameNow) {
     const std::uint64_t dtMs    = (nowMs > g_lastTelemetryTick) ? (nowMs - g_lastTelemetryTick) : 1ULL;
@@ -392,12 +404,9 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
     const float shownScale = (std::isfinite(curApplied) && curApplied >= 0.45f && curApplied <= 1.0f)
         ? curApplied
         : tele.lastAppliedScale;
-    const std::uint32_t scaledW = (vpW >= 16U)
-        ? (static_cast<std::uint32_t>(static_cast<float>(vpW) * shownScale) & ~15U)
-        : vpW;
-    const std::uint32_t scaledH = (vpH > 0U)
-        ? static_cast<std::uint32_t>(static_cast<float>(vpH) * shownScale)
-        : vpH;
+    std::uint32_t scaledW = vpW;
+    std::uint32_t scaledH = vpH;
+    dynres::ComputeScaledRenderDimensions(vpW, vpH, shownScale, baseScale, scaledW, scaledH);
 
     char modeLabel[32]{};
     if (cfg.mode == dynres::DynResMode::Menu) {
@@ -421,7 +430,7 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
     dynres::Log(
         "stats: on=%d mode=%s target=%s | %.1f fps (%.2f ms, %lluF) | "
         "gpu{avg=%.2fms max=%.2fms ema=%.2fms lag=%.1fF valid=%llu inv=%llu} | "
-        "scale{cur=%.3f min=%.3f res=%ux%u/%ux%u drops=%llu(sev=%llu) rec=%llu}",
+        "scale{cur=%.3f base=%.2f cas=%d min=%.3f res=%ux%u/%ux%u drops=%llu(sev=%llu) rec=%llu}",
         cfg.enabled ? 1 : 0,
         modeLabel,
         targetLabel,
@@ -429,7 +438,7 @@ void FlushTelemetryLog(const dynres::Config&          cfg,
         avgGpuMs, tele.maxGpuMs, tele.lastEmaGpuMs, avgLag,
         static_cast<unsigned long long>(tele.validGpuSamples),
         static_cast<unsigned long long>(tele.invalidGpuSamples),
-        shownScale, tele.minScaleSeen,
+        shownScale, baseScale, casActive ? 1 : 0, tele.minScaleSeen,
         scaledW, scaledH, vpW, vpH,
         static_cast<unsigned long long>(tele.scaleDrops),
         static_cast<unsigned long long>(tele.severeDrops),
@@ -605,14 +614,12 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
                                   snap.curApplied >= 0.45f && snap.curApplied <= 1.0f)
             ? snap.curApplied
             : step.desiredScale;
+        const float effBaseScale = snap.ok ? snap.baseScale : g_liveStats.baseScale;
         const std::uint32_t vpW = snap.ok ? snap.vpW : g_liveStats.vpW;
         const std::uint32_t vpH = snap.ok ? snap.vpH : g_liveStats.vpH;
-        const std::uint32_t scaledW = (vpW >= 16U)
-            ? (static_cast<std::uint32_t>(static_cast<float>(vpW) * shownScale) & ~15U)
-            : vpW;
-        const std::uint32_t scaledH = (vpH > 0U)
-            ? static_cast<std::uint32_t>(static_cast<float>(vpH) * shownScale)
-            : vpH;
+        std::uint32_t scaledW = vpW;
+        std::uint32_t scaledH = vpH;
+        dynres::ComputeScaledRenderDimensions(vpW, vpH, shownScale, effBaseScale, scaledW, scaledH);
 
         g_liveStats.enabled            = cfgCopy.enabled;
         g_liveStats.mode               = cfgCopy.mode;
@@ -620,6 +627,8 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
         g_liveStats.controllerActive   = step.controllerActive;
         g_liveStats.waitingForFpsCap   = step.waitingForFpsCap;
         g_liveStats.usedFreshD3D12     = snap.usedFreshD3D12;
+        g_liveStats.casActive          = snap.ok ? snap.casActive : g_liveStats.casActive;
+        g_liveStats.baseScale          = effBaseScale;
         g_liveStats.currentScale       = shownScale;
         g_liveStats.desiredScale       = step.desiredScale;
         if (shownScale < g_liveStats.sessionMinScale) {
@@ -653,7 +662,9 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
              (nowMs - g_lastTelemetryTick) >= static_cast<std::uint64_t>(cfgCopy.telemetryLogSec) * 1000ULL)) {
             teleSnap = g_dynRes.ConsumeTelemetry();
             FlushTelemetryLog(cfgCopy, teleSnap, snap.menuState, step.effectiveTargetFps, engineCap,
-                              step.waitingForFpsCap, snap.vpW, snap.vpH, snap.curApplied, nowMs, frameNow);
+                              step.waitingForFpsCap, snap.vpW, snap.vpH, snap.curApplied,
+                              snap.ok ? snap.baseScale : 1.0f, snap.ok && snap.casActive,
+                              nowMs, frameNow);
         }
     }
 
@@ -685,6 +696,88 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
             dynres::QuantizeScale16px(step.desiredScale, snap.vpW, snap.baseScale);
         if (step.shouldApply || std::fabs(snap.curApplied - expectedQuantized) > 0.001f) {
             ApplyContentScaleSEH(sMhRender, step.desiredScale);
+        }
+    }
+}
+
+bool TryNormalizeSceneScaleForUpscaleOutSEH(std::uintptr_t cScene, float& outSavedScale) noexcept {
+    outSavedScale = 1.0f;
+    if (!g_exeBase || !IsCanonicalPtr(cScene) || (cScene & 0x7ULL) != 0ULL) {
+        return false;
+    }
+    __try {
+        const std::uintptr_t sMhRender = *reinterpret_cast<const std::uintptr_t*>(
+            g_exeBase + dynres::addr::kRvaSMhRenderInstance);
+        if (!IsCanonicalPtr(sMhRender) || (sMhRender & 0x7ULL) != 0ULL) {
+            return false;
+        }
+
+        dynres::UpscaleCopyState st{};
+        st.hasPostTarget = (*reinterpret_cast<const std::uintptr_t*>(
+                                cScene + dynres::addr::kOffScenePostTarget) != 0ULL);
+        st.temporalUpsampleActive = ((*reinterpret_cast<const std::uint32_t*>(
+                                          cScene + dynres::addr::kOffSceneFlags) &
+                                      dynres::addr::kSceneFlagTemporalUpsample) != 0U);
+        const bool hasUpscaleFlag = (*reinterpret_cast<const std::uint8_t*>(
+                                         cScene + dynres::addr::kOffSceneHasUpscaleOut) != 0U);
+        const std::uintptr_t upscaleTex = *reinterpret_cast<const std::uintptr_t*>(
+            cScene + dynres::addr::kOffSceneUpscaleOut);
+        st.sceneHasUpscaleOut = hasUpscaleFlag && IsCanonicalPtr(upscaleTex);
+
+        st.useCas = (*reinterpret_cast<const std::uint8_t*>(
+                         sMhRender + dynres::addr::kOffRenderUseCas) != 0U);
+        st.renderBaseScale = *reinterpret_cast<const float*>(
+            sMhRender + dynres::addr::kOffRenderBaseImageScale);
+        st.sceneContentScale = *reinterpret_cast<const float*>(
+            cScene + dynres::addr::kOffSceneContentScale);
+
+        const bool dlssByte = (*reinterpret_cast<const std::uint8_t*>(
+                                   sMhRender + dynres::addr::kOffRenderDlssReady) != 0U);
+        const bool dlssFlag = ((*reinterpret_cast<const std::uint8_t*>(
+                                    sMhRender + dynres::addr::kOffRenderUpscaleFlags) & 0x02U) != 0U);
+        if (dlssByte && dlssFlag) {
+            const std::uintptr_t d3d = *reinterpret_cast<const std::uintptr_t*>(
+                sMhRender + dynres::addr::kOffRenderCD3D);
+            if (IsCanonicalPtr(d3d) && (d3d & 0x7ULL) == 0ULL &&
+                *reinterpret_cast<const std::uint8_t*>(d3d + dynres::addr::kOffD3DNgxReady) != 0U) {
+                st.dlssOuterActive = true;
+                st.dlssHandleValid = (*reinterpret_cast<const std::uintptr_t*>(
+                                          d3d + dynres::addr::kOffD3DNgxContext) != 0ULL);
+            }
+        }
+
+        if (!dynres::ShouldNormalizeSceneScaleForUpscaleOut(st)) {
+            return false;
+        }
+        outSavedScale = st.sceneContentScale;
+        *reinterpret_cast<float*>(cScene + dynres::addr::kOffSceneContentScale) = 1.0f;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreSceneScaleSEH(std::uintptr_t cScene, float savedScale) noexcept {
+    if (!IsCanonicalPtr(cScene) || (cScene & 0x7ULL) != 0ULL) return;
+    __try {
+        *reinterpret_cast<float*>(cScene + dynres::addr::kOffSceneContentScale) = savedScale;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hook_DrawScene(std::uintptr_t cDraw,
+                               std::uintptr_t cScene,
+                               std::uint32_t  passFlags,
+                               const char*    passName,
+                               std::uint8_t   arg5) {
+    if (!g_origDrawScene) return;
+    float savedScale = 1.0f;
+    const bool normalized = TryNormalizeSceneScaleForUpscaleOutSEH(cScene, savedScale);
+    __try {
+        g_origDrawScene(cDraw, cScene, passFlags, passName, arg5);
+    } __finally {
+        if (normalized) {
+            RestoreSceneScaleSEH(cScene, savedScale);
         }
     }
 }
@@ -768,6 +861,17 @@ bool InitializePlugin() {
         return false;
     }
 
+    const auto& drawSceneSpec = dynres::addr::kPrologueChecks[2];
+    if (!dynres::hook::PrepareDetour(
+            g_exeBase + drawSceneSpec.rva,
+            drawSceneSpec.patchLen,
+            reinterpret_cast<void*>(&Hook_DrawScene),
+            reinterpret_cast<void**>(&g_origDrawScene),
+            drawSceneSpec.prologue)) {
+        dynres::Log("ERROR: PrepareDetour failed for %s @ RVA 0x%08X", drawSceneSpec.name, drawSceneSpec.rva);
+        return false;
+    }
+
     if (!dynres::hook::FinalizeAndInstallAll()) {
         dynres::Log("ERROR: FinalizeAndInstallAll failed");
         dynres::hook::RemoveAllHooks();
@@ -776,8 +880,9 @@ bool InitializePlugin() {
 
     char k1[16]{}, k2[16]{}, k3[16]{};
     std::lock_guard<std::mutex> lk(g_stateMx);
-    dynres::Log("READY: 1 hook active (%s @ RVA 0x%08X) | Toggle=%s CycleMode=%s Reload/Stats=%s",
+    dynres::Log("READY: 2 hooks active (%s @ RVA 0x%08X, %s @ RVA 0x%08X) | Toggle=%s CycleMode=%s Reload/Stats=%s",
                 hookSpec.name, hookSpec.rva,
+                drawSceneSpec.name, drawSceneSpec.rva,
                 dynres::VirtualKeyShortLabel(g_cfg.vkTogglePlugin, k1),
                 dynres::VirtualKeyShortLabel(g_cfg.vkCycleMode, k2),
                 dynres::VirtualKeyShortLabel(g_cfg.vkReloadIni, k3));

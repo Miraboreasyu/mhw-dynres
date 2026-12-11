@@ -2,7 +2,7 @@
 
 > [中文说明](README.md)
 
-A **GPU-hardware-timestamp-driven dynamic resolution plugin** for **Monster Hunter: World — Iceborne (Steam 15.23, Build `15539686`)** (Stracker's Loader plugin, **1 hook total**, **DX12 + DX11**, **SDR + HDR**, **0-ULP TAS-safe**).
+A **GPU-hardware-timestamp-driven dynamic resolution plugin** for **Monster Hunter: World — Iceborne (Steam 15.23, Build `15539686`)** (Stracker's Loader plugin, **2 hooks total**, **DX12 + DX11**, **SDR + HDR**, **FidelityFX CAS / DLSS compatible**, **0-ULP TAS-safe**).
 
 ---
 
@@ -29,7 +29,7 @@ Tested on **RX 9070 XT, 3840×2160 HDR, DirectX 12, 90 FPS cap** during full Fat
 - Even when sudden close-range flame breath spiked raw GPU frame time to **`18.89 ms`**, the severe-spike fast path caught it in 1 frame (`0.820` scale) and held **`89.6 FPS` (`11.16 ms`)**;
 - Typical combat stays at **`92% ~ 100%`** (`3520x1980 ~ 3840x2160`), recovering smoothly to exact native `3840x2160` as soon as the GPU clears up, while keeping all UI/HUD at native 4K.
 
-> **DX11 note**: On **DX12**, the plugin achieves ~3-frame readback lag without touching any D3D API. On **DX11**, timestamps live behind driver-managed `ID3D11Query` objects read on the render thread (`ID3D11DeviceContext::GetData`), so to keep the plugin strictly 1-hook and race-free it safely falls back to the 6-frame `+0x1F518` ring while retaining auto FPS-cap detection, severe-spike fast drops, and menu integration.
+> **DX11 note**: On **DX12**, the plugin achieves ~3-frame readback lag without touching any D3D API. On **DX11**, timestamps live behind driver-managed `ID3D11Query` objects read on the render thread (`ID3D11DeviceContext::GetData`), so to avoid touching D3D APIs and stay race-free it safely falls back to the 6-frame `+0x1F518` ring while retaining auto FPS-cap detection, severe-spike fast drops, and menu integration.
 
 ---
 
@@ -56,7 +56,8 @@ Tested on **RX 9070 XT, 3840×2160 HDR, DirectX 12, 90 FPS cap** during full Fat
 
 2. **Always-On Override (`Mode=dynamic`, compatible with `Image Quality = High` + `FidelityFX CAS`)**
    To pair dynamic scaling with MHW's built-in **High** preset and **FidelityFX CAS** sharpening:
-   - Press **`F10`** in-game to cycle to `dynamic`, or set `Mode=dynamic` in `mhw_dynres.ini`.
+   - Press **`F10`** in-game (or use the `DynRes` tab when `mhw_overlay.dll` is loaded) to switch to `dynamic`, or set `Mode=dynamic` in `mhw_dynres.ini`.
+   - **v1.1.1 Engine Bug Fix**: Vanilla MHW locks `ContentScale = 1.00` whenever `FidelityFX CAS` (`0.80x` base render scale) or `DLSS` is active, and `cDraw::drawScene` (`0x1423C7946` / `0x1423C7A49`) erroneously checks `cScene->mContentScale == 1.0f` even after `CSCASFilter` / `DLSS` has already upscaled `PostTarget` into full-resolution `UpscaleOut` (`cScene + 0x6A0`) — causing `System_Copy` to crop `[0..S, 0..S]` a second time and push the viewport offscreen. v1.1.1 fixes this in `cDraw::drawScene` so `CSCASFilter` upscales the dynamic sub-rect (`0.50x..0.80x`) cleanly to full screen in a single pass via 1:1 `CopyTextureRegion`.
 
 ### Optional: `mhw-overlay` Unified Overlay Integration (v1.1.0+)
 
@@ -108,7 +109,7 @@ Edits to `nativePC\plugins\mhw_dynres.ini` auto-reload within ~0.5s. Hotkeys tri
 
 ## Architecture & Safety
 
-- **Single Hook**: Hooks only **`sMhRender::updateDynamicResolution` (`RVA 0x0229ED30`)** via atomic 64-bit CAS over an 8-byte-aligned prologue, sealing its single 4 KB trampoline page as `PAGE_EXECUTE_READ` (zero permanent RWX memory).
+- **Minimal Two-Hook Design**: Hooks only **`sMhRender::updateDynamicResolution` (`RVA 0x0229ED30`)** and **`cDraw::drawScene` (`RVA 0x023C3790`, fixing vanilla's post-CAS/DLSS `UpscaleOut` double-crop bug)** via atomic 64-bit CAS over aligned prologues, sealing its single 4 KB trampoline page as `PAGE_EXECUTE_READ` (zero permanent RWX memory).
 - **Hook-Chaining Friendly**: Cleanly chains over pre-existing canonical `E9` / `FF 25` detours.
 - **Zero Visual / Gameplay Side Effects**: Calls the engine's own `sMhRender::setContentScale` (`RVA 0x0229BD70`); allocates zero render targets, touches zero shadow/particle/SSR passes, and preserves 0-ULP TAS determinism.
 - **Minimal Dependencies**: `mhw_dynres.dll` imports strictly `KERNEL32.dll` and `USER32.dll`.
