@@ -229,7 +229,7 @@ void DrawDynResTabImpl(const MhwOverlayTabCtx* ctx) {
         if (stats.usedFreshD3D12) {
             std::snprintf(valBuf, sizeof(valBuf), "DX12 Ring (lag %uF)", stats.gpuLagFrames);
         } else {
-            std::snprintf(valBuf, sizeof(valBuf), "Engine Ring (~%uF)", stats.gpuLagFrames);
+            std::snprintf(valBuf, sizeof(valBuf), "Engine Ring (~%uF, Med5)", stats.gpuLagFrames);
         }
         ui->TextDisabled(valBuf);
 

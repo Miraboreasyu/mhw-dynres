@@ -20,6 +20,35 @@ inline float ClampFloat(float v, float lo, float hi) noexcept {
     return v;
 }
 
+inline float Median3(float a, float b, float c) noexcept {
+    if (a > b) std::swap(a, b);
+    if (b > c) std::swap(b, c);
+    if (a > b) std::swap(a, b);
+    return b;
+}
+
+inline float MedianUpTo5(const float* v, std::uint32_t count) noexcept {
+    if (!v || count == 0U) return 0.0f;
+    if (count == 1U) return v[0];
+    if (count == 2U) return std::min(v[0], v[1]);
+    if (count == 3U) return Median3(v[0], v[1], v[2]);
+    const std::uint32_t n = (count > 5U) ? 5U : count;
+    float tmp[5]{};
+    for (std::uint32_t i = 0U; i < n; ++i) {
+        tmp[i] = v[i];
+    }
+    for (std::uint32_t i = 1U; i < n; ++i) {
+        const float key = tmp[i];
+        std::uint32_t j = i;
+        while (j > 0U && tmp[j - 1U] > key) {
+            tmp[j] = tmp[j - 1U];
+            --j;
+        }
+        tmp[j] = key;
+    }
+    return tmp[(n - 1U) / 2U];
+}
+
 inline float ResolveTargetFps(float configuredTargetFps, float engineFpsCap) noexcept {
     if (std::isfinite(configuredTargetFps) && configuredTargetFps >= 30.0f) {
         return ClampFloat(configuredTargetFps, 30.0f, 240.0f);
@@ -259,6 +288,7 @@ public:
         std::uint32_t       gpuLagFrames      = 6U;
         bool                isDuplicateSample = false;
         GameMenuDynResState menuState         = GameMenuDynResState::Off;
+        bool                enableSpikeFilter = false; // 5-sample median filter for DX11 engine-ring timestamps
     };
 
     struct StepOutput {
@@ -270,17 +300,24 @@ public:
     };
 
     void Reset() noexcept {
-        currentScale_      = 1.0f;
-        emaGpuMs_          = 0.0f;
-        hasEma_            = false;
-        wasEnabled_        = false;
-        wasMenuDriven_     = false;
-        lastActionWasDrop_ = false;
-        warmupFrames_      = 8U;
-        cooldownFrames_    = 0U;
-        overBudgetStreak_  = 0U;
-        underBudgetStreak_ = 0U;
-        tele_              = DynResTelemetry{};
+        currentScale_         = 1.0f;
+        emaGpuMs_             = 0.0f;
+        hasEma_               = false;
+        wasEnabled_           = false;
+        wasMenuDriven_        = false;
+        lastActionWasDrop_    = false;
+        warmupFrames_         = 8U;
+        cooldownFrames_       = 0U;
+        overBudgetStreak_     = 0U;
+        underBudgetStreak_    = 0U;
+        deadbandSafeStreak_   = 0U;
+        probeBackoff_         = 1U;
+        probeCeilingScale_    = 2.0f;
+        lastRecoveryWasProbe_ = false;
+        for (float& s : spikeWindow_) s = 0.0f;
+        spikeWindowCount_     = 0U;
+        spikeWindowCursor_    = 0U;
+        tele_                 = DynResTelemetry{};
     }
 
     StepOutput Update(const StepInput& in, const Config& cfg) noexcept {
@@ -303,23 +340,37 @@ public:
         const std::uint32_t effLag = (in.gpuLagFrames >= 1U && in.gpuLagFrames <= 6U)
             ? in.gpuLagFrames
             : 6U;
-        bool validGpu = false;
+        bool  validGpu    = false;
+        float sampleGpuMs = 0.0f;
         if (!in.isDuplicateSample) {
             validGpu = !in.queryInvalid && std::isfinite(in.gpuMs) &&
                        in.gpuMs > 0.1f && in.gpuMs <= 100.0f;
             if (validGpu) {
+                spikeWindow_[spikeWindowCursor_] = in.gpuMs;
+                spikeWindowCursor_ = (spikeWindowCursor_ + 1U) % 5U;
+                if (spikeWindowCount_ < 5U) {
+                    ++spikeWindowCount_;
+                }
+                if (in.enableSpikeFilter) {
+                    sampleGpuMs = MedianUpTo5(spikeWindow_, spikeWindowCount_);
+                } else {
+                    sampleGpuMs = in.gpuMs;
+                }
+
                 ++tele_.validGpuSamples;
                 ++tele_.lagSamples;
                 tele_.sumLagFrames += effLag;
-                tele_.sumGpuMs += static_cast<double>(in.gpuMs);
-                if (in.gpuMs > tele_.maxGpuMs) tele_.maxGpuMs = in.gpuMs;
-                tele_.lastGpuMs = in.gpuMs;
+                tele_.sumGpuMs += static_cast<double>(sampleGpuMs);
+                if (sampleGpuMs > tele_.maxGpuMs) tele_.maxGpuMs = sampleGpuMs;
+                tele_.lastGpuMs = sampleGpuMs;
                 if (!hasEma_) {
-                    emaGpuMs_ = in.gpuMs;
+                    emaGpuMs_ = sampleGpuMs;
                     hasEma_   = true;
+                } else if (in.enableSpikeFilter && spikeWindowCount_ <= 3U && sampleGpuMs < emaGpuMs_) {
+                    emaGpuMs_ = sampleGpuMs;
                 } else {
-                    const float alpha = (in.gpuMs > emaGpuMs_) ? 0.45f : 0.30f;
-                    emaGpuMs_ += alpha * (in.gpuMs - emaGpuMs_);
+                    const float alpha = (sampleGpuMs > emaGpuMs_) ? 0.45f : 0.30f;
+                    emaGpuMs_ += alpha * (sampleGpuMs - emaGpuMs_);
                 }
                 tele_.lastEmaGpuMs = emaGpuMs_;
             } else {
@@ -335,10 +386,14 @@ public:
             wasEnabled_        = false;
             wasMenuDriven_     = false;
             lastActionWasDrop_ = false;
-            warmupFrames_      = 8U;
-            cooldownFrames_    = 0U;
-            overBudgetStreak_  = 0U;
-            underBudgetStreak_ = 0U;
+            warmupFrames_         = 8U;
+            cooldownFrames_       = 0U;
+            overBudgetStreak_     = 0U;
+            underBudgetStreak_    = 0U;
+            deadbandSafeStreak_   = 0U;
+            probeBackoff_         = 1U;
+            probeCeilingScale_    = 2.0f;
+            lastRecoveryWasProbe_ = false;
             tele_.lastAppliedScale = 1.0f;
             out.desiredScale   = 1.0f;
             out.shouldApply    = needRestore;
@@ -360,8 +415,12 @@ public:
             else if (effCfg.mode == DynResMode::Fixed75) targetFixed = 0.75f;
             const float clamped = ClampFloat(targetFixed, effMin, effMax);
             const bool changed  = std::fabs(clamped - currentScale_) > 0.002f;
-            currentScale_ = clamped;
-            lastActionWasDrop_ = false;
+            currentScale_         = clamped;
+            lastActionWasDrop_    = false;
+            deadbandSafeStreak_   = 0U;
+            probeBackoff_         = 1U;
+            probeCeilingScale_    = 2.0f;
+            lastRecoveryWasProbe_ = false;
             RecordAppliedScale();
             out.desiredScale = currentScale_;
             out.shouldApply  = changed;
@@ -406,30 +465,38 @@ public:
         const float dropHighMs    = budgetMs * (effCfg.dropThresholdPct * 0.01f);
         const float severeDropMs  = budgetMs * (effCfg.severeThresholdPct * 0.01f);
         const float recoverLowMs  = budgetMs * (effCfg.recoverThresholdPct * 0.01f);
+        const float probeCapMs    = budgetMs * (0.5f * (effCfg.recoverThresholdPct + effCfg.dropThresholdPct) * 0.01f);
         const float targetMidMs   = budgetMs * 0.84f;
         const std::uint32_t settleFrames =
             std::min(effCfg.dropCooldownFrames, std::max(2U, effLag + 1U));
 
-        const bool isSevere   = (in.gpuMs >= severeDropMs);
-        const bool isMildOver = (emaGpuMs_ > dropHighMs && in.gpuMs > dropHighMs);
+        const bool isSevere   = (sampleGpuMs >= severeDropMs);
+        const bool isMildOver = (emaGpuMs_ > dropHighMs && sampleGpuMs > dropHighMs);
 
         if (isSevere || isMildOver) {
-            underBudgetStreak_ = 0U;
+            underBudgetStreak_  = 0U;
+            deadbandSafeStreak_ = 0U;
             ++overBudgetStreak_;
             const std::uint32_t neededConfirm =
                 (isSevere || lastActionWasDrop_) ? 1U : effCfg.dropConfirmFrames;
             if (overBudgetStreak_ >= neededConfirm && currentScale_ > effMin + 0.0005f) {
-                if (isSevere && in.gpuMs > emaGpuMs_) {
-                    emaGpuMs_ = in.gpuMs;
+                if (isSevere && sampleGpuMs > emaGpuMs_) {
+                    emaGpuMs_ = sampleGpuMs;
                     tele_.lastEmaGpuMs = emaGpuMs_;
                 }
-                const float effectiveGpu = isSevere ? std::max(emaGpuMs_, in.gpuMs) : emaGpuMs_;
+                const float prevScale    = currentScale_;
+                const float effectiveGpu = isSevere ? std::max(emaGpuMs_, sampleGpuMs) : emaGpuMs_;
                 const float maxStep      = isSevere ? effCfg.severeMaxDropStep : effCfg.maxDropStep;
                 const float ratio        = std::sqrt(targetMidMs / effectiveGpu);
                 const float desired      = currentScale_ * ratio;
                 const float rawStep      = currentScale_ - desired;
                 const float step         = ClampFloat(rawStep, 0.02f, maxStep);
                 currentScale_            = std::max(effMin, currentScale_ - step);
+                if (lastRecoveryWasProbe_ || prevScale >= probeCeilingScale_ - 0.005f) {
+                    probeCeilingScale_ = std::min(probeCeilingScale_, prevScale);
+                    probeBackoff_      = std::min(8U, probeBackoff_ * 2U);
+                }
+                lastRecoveryWasProbe_    = false;
                 overBudgetStreak_        = 0U;
                 cooldownFrames_          = settleFrames;
                 lastActionWasDrop_       = true;
@@ -439,8 +506,12 @@ public:
                 }
                 changed = true;
             }
-        } else if (emaGpuMs_ < recoverLowMs && in.gpuMs < recoverLowMs) {
-            overBudgetStreak_ = 0U;
+        } else if (emaGpuMs_ < recoverLowMs && sampleGpuMs < recoverLowMs) {
+            overBudgetStreak_     = 0U;
+            deadbandSafeStreak_   = 0U;
+            probeBackoff_         = 1U;
+            probeCeilingScale_    = 2.0f;
+            lastRecoveryWasProbe_ = false;
             ++underBudgetStreak_;
             if (underBudgetStreak_ >= effCfg.recoverCooldownFrames && currentScale_ < effMax - 0.00001f) {
                 currentScale_ = std::min(effMax, currentScale_ + effCfg.recoverStep);
@@ -453,10 +524,56 @@ public:
                 ++tele_.scaleRecovers;
                 changed = true;
             }
-        } else {
+        } else if (emaGpuMs_ < probeCapMs && sampleGpuMs < probeCapMs) {
+            // Lower half of the deadband ([recoverLowMs, midpoint]):
+            // Modern GPUs dynamically downclock under an FPS cap when scale < 1.0, parking GPU
+            // frame time around 76-82% of budget even though native 1.000 runs at the same ms.
+            // Gently decay fast-recovery streak and slowly probe upward with exponential ceiling
+            // backoff if a probe ever hits a real GPU limit.
             overBudgetStreak_  = 0U;
-            underBudgetStreak_ = 0U;
             lastActionWasDrop_ = false;
+            if (underBudgetStreak_ > 0U) {
+                --underBudgetStreak_;
+            }
+            if (currentScale_ < effMax - 0.00001f) {
+                ++deadbandSafeStreak_;
+                if (lastRecoveryWasProbe_ && deadbandSafeStreak_ >= 45U &&
+                    currentScale_ >= probeCeilingScale_ - 0.005f) {
+                    probeBackoff_         = 1U;
+                    probeCeilingScale_    = 2.0f;
+                    lastRecoveryWasProbe_ = false;
+                }
+                const std::uint32_t baseProbeFrames = std::max(effCfg.recoverCooldownFrames * 3U, 72U);
+                const std::uint32_t effBackoff =
+                    (currentScale_ + effCfg.recoverStep + 0.005f >= probeCeilingScale_) ? probeBackoff_ : 1U;
+                if (deadbandSafeStreak_ >= baseProbeFrames * effBackoff) {
+                    currentScale_ = std::min(effMax, currentScale_ + effCfg.recoverStep);
+                    if (effMax - currentScale_ <= 0.006f) {
+                        currentScale_ = effMax;
+                    }
+                    underBudgetStreak_  = 0U;
+                    deadbandSafeStreak_ = 0U;
+                    cooldownFrames_     = settleFrames;
+                    const bool reachedMax = (currentScale_ >= effMax - 0.00001f);
+                    lastRecoveryWasProbe_ = !reachedMax;
+                    if (reachedMax) {
+                        probeBackoff_      = 1U;
+                        probeCeilingScale_ = 2.0f;
+                    }
+                    ++tele_.scaleRecovers;
+                    changed = true;
+                }
+            } else {
+                deadbandSafeStreak_   = 0U;
+                probeBackoff_         = 1U;
+                probeCeilingScale_    = 2.0f;
+                lastRecoveryWasProbe_ = false;
+            }
+        } else {
+            overBudgetStreak_   = 0U;
+            underBudgetStreak_  = 0U;
+            deadbandSafeStreak_ = 0U;
+            lastActionWasDrop_  = false;
         }
 
         RecordAppliedScale();
@@ -500,8 +617,15 @@ private:
     bool          lastActionWasDrop_ = false;
     std::uint32_t warmupFrames_      = 8U;
     std::uint32_t cooldownFrames_    = 0U;
-    std::uint32_t overBudgetStreak_  = 0U;
-    std::uint32_t underBudgetStreak_ = 0U;
+    std::uint32_t overBudgetStreak_     = 0U;
+    std::uint32_t underBudgetStreak_    = 0U;
+    std::uint32_t deadbandSafeStreak_   = 0U;
+    std::uint32_t probeBackoff_         = 1U;
+    float         probeCeilingScale_    = 2.0f;
+    bool          lastRecoveryWasProbe_ = false;
+    float         spikeWindow_[5]{};
+    std::uint32_t spikeWindowCount_     = 0U;
+    std::uint32_t spikeWindowCursor_    = 0U;
     DynResTelemetry tele_{};
 };
 

@@ -62,6 +62,7 @@ std::uint64_t               g_fpsWindowTick      = 0ULL;
 std::uint64_t               g_fpsWindowFrame     = 0ULL;
 float                       g_smoothedFps        = 0.0f;
 std::uint64_t               g_lastFreshEndTs     = 0ULL;
+std::uint64_t               g_lastEngineEndTs    = 0ULL;
 bool                        g_hasMenuState       = false;
 dynres::GameMenuDynResState g_lastMenuState      = dynres::GameMenuDynResState::Off;
 bool                        g_loggedUnlimitedHint = false;
@@ -211,6 +212,7 @@ struct RenderSnapshot {
     std::uint32_t               vpH             = 0U;
     std::uint32_t               gpuLagFrames    = 6U;
     std::uint64_t               freshEndTs      = 0ULL;
+    std::uint64_t               engineEndTs     = 0ULL;
     dynres::GameMenuDynResState menuState       = dynres::GameMenuDynResState::Off;
 };
 
@@ -337,6 +339,8 @@ RenderSnapshot ReadRenderStateSEH(std::uintptr_t sMhRender) noexcept {
             sMhRender + dynres::addr::kOffRenderViewportW);
         s.vpH             = *reinterpret_cast<const std::uint32_t*>(
             sMhRender + dynres::addr::kOffRenderViewportH);
+        s.engineEndTs     = *reinterpret_cast<const std::uint64_t*>(
+            sMhRender + dynres::addr::kOffRenderGpuEndTs);
         s.ok              = true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         s.ok = false;
@@ -560,6 +564,8 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
         in.gpuLagFrames   = snap.gpuLagFrames;
         in.menuState      = snap.menuState;
         if (snap.usedFreshD3D12) {
+            g_lastEngineEndTs    = 0ULL;
+            in.enableSpikeFilter = false;
             if (snap.freshEndTs == g_lastFreshEndTs) {
                 in.isDuplicateSample = true;
             } else {
@@ -568,7 +574,17 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
             }
         } else {
             g_lastFreshEndTs     = 0ULL;
-            in.isDuplicateSample = false;
+            in.enableSpikeFilter = true;
+            if (snap.ok && !snap.queryInvalid && snap.engineEndTs != 0ULL) {
+                if (snap.engineEndTs == g_lastEngineEndTs) {
+                    in.isDuplicateSample = true;
+                } else {
+                    g_lastEngineEndTs    = snap.engineEndTs;
+                    in.isDuplicateSample = false;
+                }
+            } else {
+                in.isDuplicateSample = false;
+            }
         }
 
         if (snap.ok && (!g_hasMenuState || snap.menuState != g_lastMenuState)) {
@@ -593,7 +609,7 @@ void __fastcall Hook_UpdateDynRes(std::uintptr_t sMhRender) {
             g_liveStats.totalRecovers += (postTele.scaleRecovers - preTele.scaleRecovers);
         }
         if (postTele.validGpuSamples > preTele.validGpuSamples) {
-            PushGpuWindowSampleLocked(in.gpuMs);
+            PushGpuWindowSampleLocked(postTele.lastGpuMs);
         }
 
         const std::uint64_t nowMs = ::GetTickCount64();
@@ -823,6 +839,7 @@ bool InitializePlugin() {
         g_fpsWindowFrame             = 0ULL;
         g_smoothedFps                = 0.0f;
         g_lastFreshEndTs             = 0ULL;
+        g_lastEngineEndTs            = 0ULL;
         g_hasMenuState               = false;
         g_lastMenuState              = dynres::GameMenuDynResState::Off;
         g_loggedUnlimitedHint        = false;

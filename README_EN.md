@@ -29,7 +29,7 @@ Tested on **RX 9070 XT, 3840×2160 HDR, DirectX 12, 90 FPS cap** during full Fat
 - Even when sudden close-range flame breath spiked raw GPU frame time to **`18.89 ms`**, the severe-spike fast path caught it in 1 frame (`0.820` scale) and held **`89.6 FPS` (`11.16 ms`)**;
 - Typical combat stays at **`92% ~ 100%`** (`3520x1980 ~ 3840x2160`), recovering smoothly to exact native `3840x2160` as soon as the GPU clears up, while keeping all UI/HUD at native 4K.
 
-> **DX11 note**: On **DX12**, the plugin achieves ~3-frame readback lag without touching any D3D API. On **DX11**, timestamps live behind driver-managed `ID3D11Query` objects read on the render thread (`ID3D11DeviceContext::GetData`), so to avoid touching D3D APIs and stay race-free it safely falls back to the 6-frame `+0x1F518` ring while retaining auto FPS-cap detection, severe-spike fast drops, and menu integration.
+> **DX11 & deadband recovery note (v1.1.2)**: On **DX12**, the plugin achieves ~3-frame readback lag without touching any D3D API. On **DX11**, timestamps live behind driver-managed `ID3D11Query` objects read on the render thread (`ID3D11DeviceContext::GetData`), so to stay race-free it safely falls back to the 6-frame `+0x1F518` ring with `endTs` deduplication and a **5-sample median spike filter (`Med5`)** that eliminates periodic 1-frame DX11 stalls and 2-frame startup shader-compile bursts without delaying sustained overload drops. Both DX11 and DX12 also include a **lower-deadband safe-headroom probe** (`[RecoverThreshold, midpoint]`) with exponential ceiling backoff so dynamic GPU downclocking under an FPS cap never traps render scale below `1.000`.
 
 ---
 

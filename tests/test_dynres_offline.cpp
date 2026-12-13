@@ -899,6 +899,109 @@ void TestDynResController() {
         EXPECT_EQ(sw, 960U);
         EXPECT_EQ(sh, 540U);
     }
+
+    // 14. DX11 Engine-Ring 5-sample median spike filter & deadband safe-headroom probe recovery:
+    //     Eliminates periodic 1-frame DX11 stalls AND 2-frame startup shader-compile bursts, while
+    //     breaking GPU-downclock deadband traps (~76-82% budget) without oscillating at real GPU limits.
+    {
+        // Median3 & MedianUpTo5 checks
+        EXPECT_NEAR(dynres::Median3(1.0f, 2.0f, 3.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(1.0f, 3.0f, 2.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(2.0f, 1.0f, 3.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(2.0f, 3.0f, 1.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(3.0f, 1.0f, 2.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(3.0f, 2.0f, 1.0f), 2.0f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(4.8f, 12.2f, 4.8f), 4.8f, 1e-6);
+        EXPECT_NEAR(dynres::Median3(15.0f, 15.0f, 4.8f), 15.0f, 1e-6);
+
+        const float burst2[5] = { 6.5f, 20.9f, 21.0f, 6.5f, 6.5f };
+        EXPECT_NEAR(dynres::MedianUpTo5(burst2, 5U), 6.5f, 1e-6);
+        const float burst3[5] = { 6.5f, 15.5f, 15.5f, 15.5f, 6.5f };
+        EXPECT_NEAR(dynres::MedianUpTo5(burst3, 5U), 15.5f, 1e-6);
+
+        dynres::Config dx11Cfg{};
+        dx11Cfg.enabled  = true;
+        dx11Cfg.mode     = dynres::DynResMode::Dynamic;
+        dx11Cfg.minScale = 0.70f;
+        dx11Cfg.maxScale = 1.00f;
+
+        dynres::DynResController dx11Ctrl;
+        dx11Ctrl.Reset();
+
+        auto mkDx11 = [](float ms) {
+            dynres::DynResController::StepInput in{};
+            in.gpuMs             = ms;
+            in.queryInvalid      = false;
+            in.engineFpsCap      = 90.0f;
+            in.baseImageScale    = 1.0f;
+            in.gpuLagFrames      = 6U;
+            in.isDuplicateSample = false;
+            in.menuState         = dynres::GameMenuDynResState::PrioritizeFramerate;
+            in.enableSpikeFilter = true;
+            return in;
+        };
+
+        // Startup sample-1 isolated spike (18ms) followed by 4.8ms should not poison EMA or drop
+        dx11Ctrl.Update(mkDx11(18.0f), dx11Cfg);
+        dx11Ctrl.Update(mkDx11(4.8f), dx11Cfg);
+        EXPECT_NEAR(dx11Ctrl.PeekTelemetry().lastEmaGpuMs, 4.8f, 0.05);
+        for (int i = 0; i < 10; ++i) {
+            dx11Ctrl.Update(mkDx11(4.8f), dx11Cfg);
+        }
+        EXPECT_NEAR(dx11Ctrl.CurrentScale(), 1.00f, 0.001);
+
+        // Simulate 120 frames with periodic 1F DX11 stalls AND 2F startup shader-compile bursts (20.9, 21.0ms)
+        float maxFilteredSeen = 0.0f;
+        for (int i = 0; i < 120; ++i) {
+            float rawMs = 4.8f;
+            if ((i % 10) == 5) rawMs = (i == 55) ? 84.7f : 18.5f;
+            if (i == 30 || i == 31) rawMs = 21.0f; // 2-frame shader-compile burst
+            const auto st = dx11Ctrl.Update(mkDx11(rawMs), dx11Cfg);
+            EXPECT_NEAR(st.desiredScale, 1.00f, 0.001);
+            if (dx11Ctrl.PeekTelemetry().lastGpuMs > maxFilteredSeen) {
+                maxFilteredSeen = dx11Ctrl.PeekTelemetry().lastGpuMs;
+            }
+            EXPECT_TRUE(dx11Ctrl.PeekTelemetry().lastEmaGpuMs < 5.2f);
+        }
+        EXPECT_TRUE(maxFilteredSeen < 5.0f);
+        EXPECT_EQ(dx11Ctrl.PeekTelemetry().scaleDrops, 0ULL);
+
+        // Genuine sustained GPU overload (3+ consecutive frames at 15.5ms @ 90fps) MUST fast-drop on 3rd frame!
+        const auto s1 = dx11Ctrl.Update(mkDx11(15.5f), dx11Cfg); // 1st frame: held by Med5
+        EXPECT_NEAR(s1.desiredScale, 1.00f, 0.001);
+        const auto s2 = dx11Ctrl.Update(mkDx11(15.5f), dx11Cfg); // 2nd frame: held by Med5
+        EXPECT_NEAR(s2.desiredScale, 1.00f, 0.001);
+        const auto s3 = dx11Ctrl.Update(mkDx11(15.5f), dx11Cfg); // 3rd frame: Med5=15.5 -> severe drop!
+        EXPECT_TRUE(s3.desiredScale < 0.85f);
+        EXPECT_EQ(dx11Ctrl.PeekTelemetry().severeDrops, 1ULL);
+
+        // GPU-downclock deadband trap test:
+        // GPU parks at 8.50ms (76.5% of 11.11ms, just above RecoverThresholdPct=76% = 8.44ms)
+        // with periodic 12.6ms DX11 spikes -> slow deadband probe MUST recover smoothly back to 1.000!
+        for (int i = 0; i < 900; ++i) {
+            const float rawMs = ((i % 10) == 4) ? 12.6f : 8.50f;
+            dx11Ctrl.Update(mkDx11(rawMs), dx11Cfg);
+        }
+        EXPECT_NEAR(dx11Ctrl.CurrentScale(), 1.00f, 0.001);
+        EXPECT_EQ(dx11Ctrl.PeekTelemetry().scaleDrops, 1ULL); // zero extra drops during deadband climb
+        EXPECT_TRUE(dx11Ctrl.PeekTelemetry().scaleRecovers >= 5ULL);
+
+        // Genuine GPU limit ceiling backoff test:
+        // If scale <= 0.825 yields 8.8ms (in deadband) but scale > 0.825 yields 10.3ms (> 90% drop threshold),
+        // exponential backoff must keep probes infrequent (<= 5 drops over 20 seconds @ 90fps).
+        dynres::DynResController ceilCtrl;
+        ceilCtrl.Reset();
+        for (int i = 0; i < 8; ++i) ceilCtrl.Update(mkDx11(7.0f), dx11Cfg);
+        for (int i = 0; i < 5; ++i) ceilCtrl.Update(mkDx11(15.5f), dx11Cfg); // drop to 0.82
+        (void)ceilCtrl.ConsumeTelemetry();
+        for (int i = 0; i < 1800; ++i) {
+            const float rawMs = (ceilCtrl.CurrentScale() <= 0.825f) ? 8.80f : 10.30f;
+            ceilCtrl.Update(mkDx11(rawMs), dx11Cfg);
+        }
+        const auto ceilTele = ceilCtrl.ConsumeTelemetry();
+        EXPECT_TRUE(ceilTele.scaleDrops <= 5ULL);
+        EXPECT_TRUE(ceilCtrl.CurrentScale() >= 0.78f && ceilCtrl.CurrentScale() <= 0.84f);
+    }
 }
 
 int g_chainedCalls = 0;
