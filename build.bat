@@ -39,6 +39,7 @@ call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
 set "ROOTDIR=%~dp0"
 set "SRCDIR=%ROOTDIR%src"
 set "INCDIR=%ROOTDIR%include"
+set "HOOKDIR=%ROOTDIR%third_party\mhw_hook"
 set "OUTDIR=%ROOTDIR%build"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 
@@ -51,11 +52,13 @@ cl.exe /nologo /std:c++17 /O2 /GL /GR- ^
     /W4 /WX /EHsc /MT ^
     /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "NOMINMAX" ^
     /utf-8 ^
-    /I "%SRCDIR%" /I "%INCDIR%" ^
+    /I "%SRCDIR%" /I "%INCDIR%" /I "%HOOKDIR%\include" ^
     "%SRCDIR%\dllmain.cpp" ^
     "%SRCDIR%\dynres_hook.cpp" ^
     "%SRCDIR%\dynres_config.cpp" ^
     "%SRCDIR%\dynres_overlay.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     /Fe:"%OUTDIR%\mhw_dynres.dll" ^
     /Fo:"%OUTDIR%\\" ^
     /LD ^
